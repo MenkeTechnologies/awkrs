@@ -138,7 +138,8 @@ fn gawk_platform_unix_reports_posix_not_rust_os() {
 }
 
 pub(crate) fn mb_cur_max_value() -> f64 {
-    #[cfg(target_os = "linux")]
+    // musl's libc crate has no _SC_MB_LEN_MAX; it takes the unix fallback.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         let v = unsafe { libc::sysconf(libc::_SC_MB_LEN_MAX) };
         if v > 0 {
