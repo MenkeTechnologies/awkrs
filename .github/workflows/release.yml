@@ -70,7 +70,13 @@ jobs:
 
       - name: Install musl tools
         if: contains(matrix.target, 'musl') && !matrix.use_cross
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+        # gmp-mpfr-sys runs GMP's configure with CC (build.rs reads only CC),
+        # so the musl legs set it to musl-gcc; HOST_CC keeps host build
+        # scripts on the glibc compiler.
+        run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          echo "CC=musl-gcc" >> "$GITHUB_ENV"
+          echo "HOST_CC=gcc" >> "$GITHUB_ENV"
 
       - name: Install native deps for aarch64-linux-gnu (gmp, mpfr)
         if: matrix.target == 'aarch64-unknown-linux-gnu' && !matrix.use_cross
