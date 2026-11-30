@@ -90,6 +90,12 @@ target-lexicon = "0.13.5"
 thiserror = "2.0"
 walkdir = "2.5"
 
+# musl builds: gmp-mpfr-sys refuses any host != target build (a glibc runner
+# building for musl counts) unless `force-cross` is on. The release workflow
+# points CC at musl-gcc for those legs so GMP/MPFR compile against musl.
+[target.'cfg(target_env = "musl")'.dependencies]
+gmp-mpfr-sys = { version = "1.7", features = ["force-cross"] }
+
 [dev-dependencies]
 tempfile = "3"
 
