@@ -253,7 +253,7 @@ Based on a survey of the major public awk implementations (BWK awk, gawk, mawk, 
 - **Direct-to-buffer print:** stdout writes go straight into a 64 KB `Vec<u8>` (flushed at file boundaries) — no per-record `String`, `format!()`, or stdout locking.
 - **Cached separators:** `OFS`/`ORS` bytes cached on the runtime, updated only on assignment. The direct-to-buffer stdout `print` path uses the full `ofs_bytes`/`ors_bytes` slices (arbitrary length; not capped at 64 bytes).
 - **Byte-level input:** `read_until(b'\n')` into a reusable `Vec<u8>` skips per-line UTF-8 validation.
-- **Regex cache:** compiled `Regex` objects cached in a `HashMap<String, Regex>`.
+- **Regex cache:** each pattern is compiled once. A pattern whose matches can differ in length gets a second, anchored engine that finds the longest match at the leftmost start, as every awk does; the others need one pass.
 - **`sub`/`gsub`:** when target is `$0`, applies the new record in one step. Literal needles reuse a cached `memmem::Finder`. Constant string operands pass via `Cow` (no per-call alloc).
 - **`parse_number`:** fast-paths plain decimal integer field text before falling back to `str::parse::<f64>()`.
 - **Slurped input:** newline scanning uses `memchr`.
