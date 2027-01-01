@@ -81,7 +81,7 @@ pub fn parse_program_bytes(src: &[u8]) -> Result<Program> {
             });
         }
     }
-    let mut p = Parser::new_bytes(src);
+    let mut p = Parser::new_bytes(src)?;
     let prog = p.parse_program()?;
     Ok(prog)
 }
@@ -104,7 +104,7 @@ pub fn parse_program(src: &str) -> Result<Program> {
     // rules before include-expansion and lexing.
     let src = crate::rust_ffi::desugar(src);
     let expanded = crate::source_expand::expand_source_directives(&src)?;
-    let mut p = Parser::new(&expanded.text);
+    let mut p = Parser::new(&expanded.text)?;
     let mut prog = p.parse_program()?;
     resolve_namespaces(&mut prog, &expanded);
     Ok(prog)
@@ -116,7 +116,7 @@ pub fn parse_program(src: &str) -> Result<Program> {
 pub fn parse_program_debug(src: &str) -> Result<Program> {
     let src = crate::rust_ffi::desugar(src);
     let expanded = crate::source_expand::expand_source_directives(&src)?;
-    let mut p = Parser::new(&expanded.text);
+    let mut p = Parser::new(&expanded.text)?;
     p.debug_lines = true;
     let mut prog = p.parse_program()?;
     resolve_namespaces(&mut prog, &expanded);
@@ -142,23 +142,44 @@ struct ParserCheckpoint<'a> {
     line: usize,
 }
 
+/// The text by which gawk tells `case` labels apart: a constant's string value
+/// (so `1`, `1.0` and `"1"` are the same label). `None` for a regex.
+fn case_constant(label: &SwitchLabel) -> Option<crate::awkstr::AwkStr> {
+    fn number(e: &Expr) -> Option<f64> {
+        match e {
+            Expr::Number(n) => Some(*n),
+            Expr::IntegerLiteral(s) => s.parse().ok(),
+            Expr::Unary {
+                op: UnaryOp::Neg,
+                expr,
+            } => number(expr).map(|n| -n),
+            _ => None,
+        }
+    }
+    match label {
+        SwitchLabel::Expr(Expr::Str(s)) => Some(s.clone()),
+        SwitchLabel::Expr(e) => number(e).map(|n| crate::runtime::num_default_display(n).into()),
+        SwitchLabel::Regexp(_) => None,
+    }
+}
+
 impl<'a> Parser<'a> {
-    fn new(src: &'a str) -> Self {
+    fn new(src: &'a str) -> Result<Self> {
         Self::new_bytes(src.as_bytes())
     }
 
-    fn new_bytes(src: &'a [u8]) -> Self {
+    fn new_bytes(src: &'a [u8]) -> Result<Self> {
         let mut lexer = Lexer::new(src);
-        let cur = lexer.next_token(true).unwrap_or(Token::Eof);
+        let cur = lexer.next_token(true)?;
         let line = lexer.line();
-        Self {
+        Ok(Self {
             lexer,
             cur,
             line,
             in_print_arg: false,
             in_printf_args: false,
             debug_lines: false,
-        }
+        })
     }
 
     /// Parse one statement, prepending a [`Stmt::SrcLine`] marker into `v` first
@@ -684,6 +705,7 @@ impl<'a> Parser<'a> {
                         msg: "expected `{` after `switch (...)`".into(),
                     });
                 }
+                let mut case_values: Vec<crate::awkstr::AwkStr> = Vec::new();
                 self.bump(false)?;
                 let mut arms = Vec::new();
                 loop {
@@ -715,6 +737,17 @@ impl<'a> Parser<'a> {
                                 });
                             }
                             self.bump(false)?;
+                            if let Some(value) = case_constant(&label) {
+                                if case_values.contains(&value) {
+                                    return Err(Error::Parse {
+                                        line: self.line,
+                                        msg: format!(
+                                            "duplicate case values in switch body: {value}"
+                                        ),
+                                    });
+                                }
+                                case_values.push(value);
+                            }
                             let stmts = self.parse_switch_case_stmts()?;
                             arms.push(SwitchArm::Case { label, stmts });
                         }
@@ -727,6 +760,12 @@ impl<'a> Parser<'a> {
                                 });
                             }
                             self.bump(false)?;
+                            if arms.iter().any(|a| matches!(a, SwitchArm::Default { .. })) {
+                                return Err(Error::Parse {
+                                    line: self.line,
+                                    msg: "duplicate `default' detected in switch body".into(),
+                                });
+                            }
                             let stmts = self.parse_switch_case_stmts()?;
                             arms.push(SwitchArm::Default { stmts });
                         }
@@ -1012,7 +1051,7 @@ impl<'a> Parser<'a> {
     fn parse_switch_case_stmts(&mut self) -> Result<Vec<Stmt>> {
         let mut stmts = Vec::new();
         loop {
-            self.skip_newlines()?;
+            self.skip_stmt_separators()?;
             if matches!(self.cur, Token::Case | Token::Default | Token::RBrace) {
                 break;
             }

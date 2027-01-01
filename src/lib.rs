@@ -143,9 +143,15 @@ macro_rules! flush_if_err {
 
 /// Run the interpreter. `bin_name` is used for diagnostics and help (e.g. `"awkrs"` or `"ars"`).
 pub fn run(bin_name: &str) -> Result<()> {
-    let mut args = Args::parse_from(crate::cli::attach_optional_option_values(
-        std::env::args_os().collect(),
-    ));
+    let argv = crate::cli::attach_optional_option_values(std::env::args_os().collect());
+    let mut args = match Args::try_parse_from(argv) {
+        Ok(args) => args,
+        // A bad command line exits 1, as in gawk; clap's own exit uses 2.
+        Err(e) => {
+            e.print()?;
+            return Err(Error::Exit(i32::from(e.use_stderr())));
+        }
+    };
     if args.show_help {
         cyber_help::print_cyberpunk_help(bin_name);
         return Ok(());

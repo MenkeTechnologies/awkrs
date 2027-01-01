@@ -564,6 +564,15 @@ fn mpfr_value_default_display(f: &Float) -> String {
     .unwrap_or_else(|_| crate::bignum::mpfr_string_trim_trailing_zeros(f.to_string()))
 }
 
+/// `n` as a string under the default **CONVFMT**, for a constant in the program.
+pub(crate) fn num_default_display(n: f64) -> String {
+    if n.fract() == 0.0 {
+        return format_number(n);
+    }
+    crate::format::awk_sprintf_with_decimal("%.6g", &[Value::Num(n)], '.', Some(','), None)
+        .unwrap_or_else(|_| format_number(n))
+}
+
 /// Longest leading substring of `s` that `f64::from_str` accepts (POSIX awk string→number prefix rule).
 /// Parseability is not monotonic in prefix length (e.g. `1` ok, `1e` err, `1e2` ok), so we scan downward.
 ///
@@ -1851,6 +1860,24 @@ fn translate_awk_re_to_rust(pat: &str, unicode: bool) -> String {
     let mut depth: i32 = 0;
     while i < chars.len() {
         let c = chars[i];
+        // gawk `\u`: one to eight hex digits, the character with that code.
+        // Without a digit it is the letter.
+        if c == '\\' && chars.get(i + 1) == Some(&'u') {
+            let digits = crate::lexer::hex_digits(chars[i + 2..].iter().copied());
+            match crate::lexer::unicode_escape(&digits) {
+                _ if digits.is_empty() => out.push('u'),
+                Some(ch) if ch.is_ascii() || unicode => {
+                    out.push_str(&format!("\\x{{{:x}}}", ch as u32));
+                }
+                Some(ch) => ch
+                    .encode_utf8(&mut [0; 4])
+                    .bytes()
+                    .for_each(|b| out.push_str(&format!("\\x{b:02x}"))),
+                None => out.push_str("\\?"),
+            }
+            i += 2 + digits.len();
+            continue;
+        }
         // POSIX/gawk octal escape: a backslash followed by up to three octal
         // digits is the character with that code, and it is recognised inside a
         // bracket expression as well as outside one. gawk, mawk and
@@ -2206,16 +2233,16 @@ pub fn check_ere_separator(pat: &str) -> std::result::Result<(), String> {
 /// | `()`,`(|)` | ok    | fatal | mixed | accepted          |
 ///
 /// Returns the reason as `Err` so the caller can name the offending pattern.
-fn ere_reject_reason(pat: &str) -> Option<&'static str> {
+pub(crate) fn ere_reject_reason(pat: &str) -> Option<&'static str> {
     let c: Vec<char> = pat.chars().collect();
     let n = c.len();
     let mut i = 0;
     let mut depth = 0i32;
     // True while the next token would be the first atom of a branch, i.e. at the
-    // start of the pattern or straight after `(`. A quantifier there is what all
-    // three references call "illegal primary" / "unbalanced" / "no preceding
-    // regular expression". Not tracked after `|`: `|x` is fatal in only two of
-    // the three, so it stays accepted.
+    // start of the pattern or straight after `(` or `|`. A quantifier there is
+    // what all three references call "illegal primary" / "unbalanced" / "no
+    // preceding regular expression". A branch with no atom at all (`|x`) is
+    // fatal in only two of the three, so it stays accepted.
     let mut need_atom = true;
     while i < n {
         match c[i] {
@@ -2274,6 +2301,10 @@ fn ere_reject_reason(pat: &str) -> Option<&'static str> {
                         need_atom = false;
                     }
                 }
+            }
+            '|' => {
+                i += 1;
+                need_atom = true;
             }
             _ => {
                 i += 1;

@@ -496,3 +496,95 @@ fn invalid_fieldwidths_is_fatal() {
         assert!(stderr.contains(why), "-v {value}: {stderr}");
     }
 }
+
+// ── program text ────────────────────────────────────────────────────────────
+
+/// A program that cannot be read as far as its first token is a syntax error
+/// like any other (exit 1 in gawk). awkrs ran it as an empty program.
+#[test]
+fn an_error_in_the_first_token_is_reported() {
+    for program in ["/abc", "\"abc", "`x", "& x", "/a(/"] {
+        let (code, stdout, stderr) = awk(&[program], "x\n");
+        assert_eq!((code, stdout.as_str()), (1, ""), "{program}");
+        assert!(
+            stderr.contains("parse error at line 1"),
+            "{program}: {stderr}"
+        );
+    }
+}
+
+/// A malformed regex literal is found when the program is parsed, so nothing
+/// runs and the exit status is 1, not the 2 of a bad dynamic regex. gawk 5.4.1;
+/// mawk and one-true-awk refuse the same programs.
+#[test]
+fn malformed_regex_literals_are_syntax_errors() {
+    for (re, why) in [
+        ("a(", "unbalanced (: /a(/"),
+        ("a|*b", "no preceding expression: /a|*b/"),
+        ("x{3,2}", "invalid interval expression: /x{3,2}/"),
+    ] {
+        let program = format!("BEGIN{{print \"ran\"; if (0) print /{re}/}}");
+        let (code, stdout, stderr) = awk(&[&program], "");
+        assert_eq!((code, stdout.as_str()), (1, ""), "{re}");
+        assert!(stderr.contains(why), "{re}: {stderr}");
+    }
+    let (code, _, _) = awk(&[r#"BEGIN{r="a("; print "x" ~ r}"#], "");
+    assert_eq!(code, 2);
+}
+
+/// gawk 5.4.1 compares `case` constants by their string values and refuses a
+/// repeated one; regexes are not compared.
+#[test]
+fn duplicate_switch_labels_are_syntax_errors() {
+    for (arms, why) in [
+        (
+            r#"case 1: case "1": print"#,
+            "duplicate case values in switch body: 1",
+        ),
+        ("case -1: case -1.0: print", "switch body: -1"),
+        (
+            "case 0.1234567: case 0.123457: print",
+            "switch body: 0.123457",
+        ),
+        (
+            "default: print; default: print",
+            "duplicate `default' detected",
+        ),
+    ] {
+        let (code, _, stderr) = awk(&[&format!("BEGIN{{switch(1){{{arms}}}}}")], "");
+        assert_eq!(code, 1, "{arms}");
+        assert!(stderr.contains(why), "{arms}: {stderr}");
+    }
+    assert_eq!(
+        ok(
+            "BEGIN{switch(1){case /2/: case /2/: print 2; default: print 3}}",
+            ""
+        ),
+        "3\n"
+    );
+}
+
+/// `\u` takes up to eight hex digits in a string, a regex and a `-v` value; a
+/// code that is no character is `?` and no digits at all is `u` (gawk 5.4.1).
+#[test]
+fn unicode_escapes() {
+    let (code, out) = run_awkrs_bytes_locale(
+        "en_US.UTF-8",
+        &["-v", r"v=\u00e9"],
+        r#"BEGIN{print "\u41g\u00000041\uzz\ud800\u110000", "\u1F600", v, length(v); print "é" ~ /^\u00e9$/, "é" ~ /^[\u00e9]$/, "e" ~ /[\u00e9]/, "é" ~ "\u00e9"}"#,
+        b"",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "AgAuzz?? 😀 é 1\n1 1 0 1\n"
+    );
+}
+
+/// A command line that cannot be parsed exits 1, as in gawk.
+#[test]
+fn bad_command_line_exits_1() {
+    assert_eq!(awk(&["--no-such-option", "BEGIN{}"], "").0, 1);
+    assert_eq!(awk(&["-f"], "").0, 1);
+    assert_eq!(awk(&["--version"], "").0, 0);
+}

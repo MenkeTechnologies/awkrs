@@ -383,6 +383,15 @@ impl<'a> Lexer<'a> {
                 }
                 if d == b'/' && in_brack == 0 {
                     self.bump_byte();
+                    // A malformed literal is a syntax error, not a fault for
+                    // the run to hit if it ever evaluates it.
+                    let text = s.to_str_lossy();
+                    if let Some(why) = crate::runtime::ere_reject_reason(&text) {
+                        return Err(Error::Parse {
+                            line: self.line,
+                            msg: format!("{why}: /{text}/"),
+                        });
+                    }
                     return Ok(Token::Regexp(s));
                 }
                 let pos = s.as_bytes().len();
@@ -507,6 +516,20 @@ impl<'a> Lexer<'a> {
                                 // and a value that could not match the byte.
                                 let v = u8::from_str_radix(&hex, 16).expect("validated hex digits");
                                 s.push_byte(v);
+                            }
+                        }
+                        // `\uHHHHHHHH` — 1-8 hex digits (gawk extension).
+                        Some('u') => {
+                            self.bump();
+                            let digits = hex_digits(std::iter::from_fn(|| {
+                                let c = self.peek().filter(char::is_ascii_hexdigit)?;
+                                self.bump();
+                                Some(c)
+                            }));
+                            match unicode_escape(&digits) {
+                                _ if digits.is_empty() => s.push_char('u'),
+                                Some(c) => s.push_char(c),
+                                None => s.push_char('?'),
                             }
                         }
                         // `\NNN` — 1-3 octal digits.
@@ -898,6 +921,19 @@ impl<'a> Lexer<'a> {
         }
         self.input[i].is_ascii_digit()
     }
+}
+
+/// The hex digits of a `\u` escape: at most eight from the front of `text`.
+pub(crate) fn hex_digits(text: impl Iterator<Item = char>) -> String {
+    text.take(8).take_while(char::is_ascii_hexdigit).collect()
+}
+
+/// The character a `\u` escape names, or `None` for a code that is not one
+/// (a surrogate, or past U+10FFFF), which gawk turns into `?`.
+pub(crate) fn unicode_escape(digits: &str) -> Option<char> {
+    u32::from_str_radix(digits, 16)
+        .ok()
+        .and_then(char::from_u32)
 }
 
 pub fn is_ident_start(c: char) -> bool {
