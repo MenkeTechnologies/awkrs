@@ -8,6 +8,7 @@
 pub mod aot;
 mod ast;
 mod ast_fmt;
+mod awkre;
 pub mod awkstr;
 /// AWKRS ASCII logo + live-stats banner (shared by the REPL and `--help`).
 pub mod banner;
@@ -1728,8 +1729,11 @@ fn process_file_slurp(
                 }
             }
             if resume.is_none() {
-                count += 1;
-                dispatch_slurp_record(cp, range_state, rt, &tail[last..], b"")?;
+                // A separator at the very end terminates the last record.
+                if last < tail.len() {
+                    count += 1;
+                    dispatch_slurp_record(cp, range_state, rt, &tail[last..], b"")?;
+                }
                 return Ok(count);
             }
         } else {

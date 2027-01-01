@@ -38,8 +38,8 @@ pub fn set_numeric_parse_mode(enabled: bool) {
 pub fn numeric_parse_mode() -> bool {
     NON_DECIMAL_PARSE.with(|c| c.get())
 }
+use crate::awkre::AwkRegex;
 use memchr::memmem;
-use regex::bytes::Regex as BytesRegex;
 
 /// Initial capacity for stdout batching (`print` accumulates here until flush).
 /// Large END blocks (e.g. `for (k in a) print …`) grow this heavily; starting larger
@@ -932,59 +932,8 @@ fn parse_ascii_integer(s: &str) -> Option<i64> {
     Some(if neg { -acc } else { acc })
 }
 
-/// Split a top-level alternation regex into its alternatives (split on `|`
-/// outside of `[]` and `()`). Backslash-escaped chars are passed through
-/// without splitting. Returns the original pattern as a single element when
-/// no top-level `|` is present.
-fn split_toplevel_alternatives(pat: &str) -> Vec<String> {
-    let mut alts = Vec::new();
-    let mut cur = String::new();
-    let mut brackets = 0i32;
-    let mut parens = 0i32;
-    let mut chars = pat.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => {
-                cur.push(c);
-                if let Some(&next) = chars.peek() {
-                    cur.push(next);
-                    chars.next();
-                }
-            }
-            '[' => {
-                brackets += 1;
-                cur.push(c);
-            }
-            ']' if brackets > 0 => {
-                brackets -= 1;
-                cur.push(c);
-            }
-            '(' => {
-                parens += 1;
-                cur.push(c);
-            }
-            ')' if parens > 0 => {
-                parens -= 1;
-                cur.push(c);
-            }
-            '|' if brackets == 0 && parens == 0 => {
-                alts.push(std::mem::take(&mut cur));
-            }
-            _ => cur.push(c),
-        }
-    }
-    alts.push(cur);
-    alts
-}
-
 /// Split `record` into fields with gawk's **FPAT** (each match is a field).
 /// Returns `false` if `fpat` is not a valid regex (caller may fall back to FS).
-///
-/// Matching is leftmost-longest, as gawk's POSIX matcher is, not the regex
-/// crate's leftmost-first: with `[^,]*|"[^"]*"` on `abc,"def, ghi",xyz`,
-/// leftmost-first takes the first alternative everywhere and splits inside the
-/// quotes. The pattern is split into its top-level alternatives, each anchored
-/// at the candidate position, and the longest match there wins.
 ///
 /// `ignore_case` is the `IGNORECASE` captured when `FPAT` was assigned
 /// ([`Runtime::fpat_ignore_case`]), not the current one.
@@ -997,33 +946,13 @@ fn split_fields_fpat(
     // "We compile them once" used to mean once per *call*, and this runs once
     // per record — `FPAT="[0-9]+"` over 300 000 records cost 3.04 s of CPU
     // against gawk's 1.39 s. Memoised like the `FS` and `split()` engines.
-    with_fpat_regexes(fpat, ignore_case, |compiled| {
-        let Some(compiled) = compiled else {
+    with_fpat_regex(fpat, ignore_case, |re| {
+        let Some(re) = re else {
             return false;
         };
-        fpat_parse_fields(record, compiled, field_ranges, None);
+        fpat_parse_fields(record, re, field_ranges, None);
         true
     })
-}
-
-/// The leftmost match starting at or after `from`, and the longest of the
-/// alternatives at that position. An empty match counts, and `from` may be
-/// `record.len()`, where only an empty match can be found.
-fn fpat_search(record: &[u8], from: usize, alts: &[BytesRegex]) -> Option<(usize, usize)> {
-    let mut pos = from;
-    loop {
-        let longest = alts
-            .iter()
-            .filter_map(|re| re.find(&record[pos..]).map(|m| m.end()))
-            .max();
-        if let Some(len) = longest {
-            return Some((pos, pos + len));
-        }
-        if pos >= record.len() {
-            return None;
-        }
-        pos += utf8_char_len_at(record, pos);
-    }
 }
 
 /// Port of gawk's `fpat_parse_field` (field.c), shared by FPAT field splitting
@@ -1038,7 +967,7 @@ fn fpat_search(record: &[u8], from: usize, alts: &[BytesRegex]) -> Option<(usize
 /// the last search failed, or a null separator when a field reached the end.
 pub(crate) fn fpat_parse_fields(
     record: &[u8],
-    alts: &[BytesRegex],
+    re: &AwkRegex,
     fields: &mut Vec<(u32, u32)>,
     mut seps: Option<&mut Vec<(u32, u32)>>,
 ) {
@@ -1047,14 +976,15 @@ pub(crate) fn fpat_parse_fields(
         s.clear();
     }
     let end = record.len();
+    let search = |from| re.find_at(record, from).map(|m| (m.start(), m.end()));
     let mut scan = 0usize;
     let mut found = None;
     while scan < end {
         let start = scan;
-        found = fpat_search(record, scan, alts);
+        found = search(scan);
         if !fields.is_empty() && found.is_some_and(|(s, e)| s == scan && e == scan) {
-            scan += utf8_char_len_at(record, scan);
-            found = fpat_search(record, scan, alts);
+            scan += utf8_char_len(&record[scan..]);
+            found = search(scan);
         }
         match found {
             Some((s, e)) => {
@@ -1076,26 +1006,6 @@ pub(crate) fn fpat_parse_fields(
         if found.is_some() {
             seps.push((end as u32, end as u32));
         }
-    }
-}
-
-#[inline]
-fn utf8_char_len_at(bytes: &[u8], pos: usize) -> usize {
-    if pos >= bytes.len() {
-        return 1;
-    }
-    let b = bytes[pos];
-    // b < 0xC0 covers both ASCII (< 0x80) and continuation bytes (0x80..0xC0);
-    // both advance by 1 byte. Continuation bytes shouldn't appear at a char
-    // boundary, but treat them safely as 1-byte advances.
-    if b < 0xC0 {
-        1
-    } else if b < 0xE0 {
-        2
-    } else if b < 0xF0 {
-        3
-    } else {
-        4
     }
 }
 
@@ -1220,14 +1130,19 @@ pub(crate) fn split_csv_gawk_fields(
 /// where all three references split on `A`, `"\\8"` likewise where they split
 /// on `8`, and `"\\d"` compiled as Rust's digit class where all three match a
 /// literal `d`.
-fn build_fs_regex(fs: &str, ignore_case: bool) -> Option<BytesRegex> {
-    let translated = translate_awk_re_to_rust(fs);
-    let mut b = regex::bytes::RegexBuilder::new(&translated);
-    // Same locale rule as the `~` engine — see `Runtime::ensure_regex`.
-    b.unicode(crate::locale_numeric::chars_are_multibyte());
-    b.case_insensitive(ignore_case);
-    b.dot_matches_new_line(true);
-    b.build().ok()
+fn build_fs_regex(fs: &str, ignore_case: bool) -> Option<AwkRegex> {
+    compile_awk_regex(fs.as_bytes(), ignore_case).ok()
+}
+
+/// Compile an awk ERE: the one place its syntax and the locale's character rule
+/// reach the engine, so `~`, `FS`, `FPAT`, `RS` and `split()` cannot disagree.
+fn compile_awk_regex(pat: &[u8], ignore_case: bool) -> std::result::Result<AwkRegex, String> {
+    let unicode = crate::locale_numeric::chars_are_multibyte();
+    AwkRegex::new(
+        &translate_awk_re_bytes_to_rust(pat, unicode),
+        ignore_case,
+        unicode,
+    )
 }
 
 /// The memoised engine for `fs`, or [`FsRegex::Unknown`] when the cache holds a
@@ -1237,7 +1152,7 @@ fn build_fs_regex(fs: &str, ignore_case: bool) -> Option<BytesRegex> {
 /// the caller needs `&mut self.field_ranges` at the same time, and a whole-`self`
 /// borrow would rule that out.
 fn memoised_fs_regex<'a>(
-    cache: &'a Option<(String, bool, Option<BytesRegex>)>,
+    cache: &'a Option<(String, bool, Option<AwkRegex>)>,
     fs: &str,
 ) -> FsRegex<'a> {
     match cache {
@@ -1264,14 +1179,14 @@ fn memoised_fs_regex<'a>(
 const SPLIT_REGEX_MEMO_MAX: usize = 256;
 
 thread_local! {
-    static SPLIT_REGEX_MEMO: std::cell::RefCell<AwkMap<String, (bool, Option<BytesRegex>)>> =
+    static SPLIT_REGEX_MEMO: std::cell::RefCell<AwkMap<String, (bool, Option<AwkRegex>)>> =
         std::cell::RefCell::new(AwkMap::default());
 }
 
 /// Run `f` with the memoised engine for `fs` (`None` when `fs` is not a valid
 /// regex). The engine is handed to a closure rather than returned because it
 /// lives inside the thread-local map.
-fn with_split_regex<R>(fs: &str, ignore_case: bool, f: impl FnOnce(Option<&BytesRegex>) -> R) -> R {
+fn with_split_regex<R>(fs: &str, ignore_case: bool, f: impl FnOnce(Option<&AwkRegex>) -> R) -> R {
     SPLIT_REGEX_MEMO.with(|memo| {
         let mut memo = memo.borrow_mut();
         let fresh = match memo.get(fs) {
@@ -1290,7 +1205,7 @@ fn with_split_regex<R>(fs: &str, ignore_case: bool, f: impl FnOnce(Option<&Bytes
     })
 }
 
-// Compiled `FPAT` alternatives, memoised per thread — the `with_split_regex`
+// The compiled `FPAT`, memoised per thread — the `with_split_regex`
 // treatment for the other per-record regex. `None` records an `FPAT` that does
 // not compile, which is what makes the splitter fall back to `FS`.
 //
@@ -1303,18 +1218,18 @@ fn with_split_regex<R>(fs: &str, ignore_case: bool, f: impl FnOnce(Option<&Bytes
 //   1 cd          # IGNORECASE set after FPAT: case-sensitive
 //   printf 'AB cd EF\n' | gawk 'BEGIN{IGNORECASE=1;FPAT="[a-z]+"}{print NF, $1}'
 //   3 AB          # IGNORECASE set before FPAT: case-insensitive
-/// `FPAT` text and `IGNORECASE` mapped to its compiled alternatives (`None`: does not compile).
-type FpatRegexMemo = AwkMap<(String, bool), Option<Vec<BytesRegex>>>;
+/// `FPAT` text and `IGNORECASE` mapped to the compiled pattern (`None`: does not compile).
+type FpatRegexMemo = AwkMap<(String, bool), Option<AwkRegex>>;
 
 thread_local! {
     static FPAT_REGEX_MEMO: std::cell::RefCell<FpatRegexMemo> =
         std::cell::RefCell::new(AwkMap::default());
 }
 
-pub(crate) fn with_fpat_regexes<R>(
+pub(crate) fn with_fpat_regex<R>(
     fpat: &str,
     ignore_case: bool,
-    f: impl FnOnce(Option<&[BytesRegex]>) -> R,
+    f: impl FnOnce(Option<&AwkRegex>) -> R,
 ) -> R {
     FPAT_REGEX_MEMO.with(|memo| {
         let mut memo = memo.borrow_mut();
@@ -1323,16 +1238,10 @@ pub(crate) fn with_fpat_regexes<R>(
             if memo.len() >= SPLIT_REGEX_MEMO_MAX {
                 memo.clear();
             }
-            // Every alternative is anchored at the candidate position, so a
-            // single failure makes the whole `FPAT` unusable.
-            let compiled = split_toplevel_alternatives(fpat)
-                .iter()
-                .map(|alt| build_fs_regex(&format!("^(?:{alt})"), ignore_case))
-                .collect::<Option<Vec<BytesRegex>>>();
-            memo.insert(key.clone(), compiled);
+            memo.insert(key.clone(), build_fs_regex(fpat, ignore_case));
         }
         let entry = memo.get(&key).expect("just inserted");
-        f(entry.as_deref())
+        f(entry.as_ref())
     })
 }
 
@@ -1348,7 +1257,7 @@ pub enum FsRegex<'a> {
     /// come in this way; they are not the per-record path.
     Unknown,
     /// The engine for exactly this `FS` and `IGNORECASE`.
-    Compiled(&'a BytesRegex),
+    Compiled(&'a AwkRegex),
     /// This `FS` is not a valid regex, and the caller already knows it. Falls
     /// back to a literal split without paying for the failed compile again.
     Invalid,
@@ -1491,7 +1400,7 @@ fn split_fields_into(
         // `RS=""; FS="[0-9]+"` on "a12b\nc345d" is three fields in every
         // reference, with "b\nc" as $2.
         let owned;
-        let re: Option<&BytesRegex> = match fs_re {
+        let re: Option<&AwkRegex> = match fs_re {
             FsRegex::Compiled(re) => Some(re),
             FsRegex::Invalid => None,
             FsRegex::Unknown => {
@@ -1611,7 +1520,7 @@ pub struct Runtime {
     /// Memoised regex `FS`: `(pattern, IGNORECASE, engine)`, where a `None`
     /// engine records a pattern that does not compile. See [`FsRegex`] for why
     /// the record loop cannot afford to build this per record.
-    pub fs_regex: Option<(String, bool, Option<BytesRegex>)>,
+    pub fs_regex: Option<(String, bool, Option<AwkRegex>)>,
     /// Open files for `getline < path` / `close`.
     pub file_handles: HashMap<String, BufReader<File>>,
     /// [`Self::read_leftover`], per redirected `getline` stream.
@@ -1682,9 +1591,9 @@ pub struct Runtime {
     /// `untyped` twice in gawk.
     pub slot_touched: Vec<bool>,
     /// Compiled regex cache (case-sensitive) — avoids recompiling the same pattern every record.
-    pub regex_cache_cs: AwkMap<Vec<u8>, BytesRegex>,
+    pub regex_cache_cs: AwkMap<Vec<u8>, AwkRegex>,
     /// Compiled regex cache when [`Self::ignore_case_flag`] is true.
-    pub regex_cache_ci: AwkMap<Vec<u8>, BytesRegex>,
+    pub regex_cache_ci: AwkMap<Vec<u8>, AwkRegex>,
     /// Cached substring searchers for literal `sub`/`gsub` patterns — faster than `str::contains` per line.
     pub memmem_finder_cache: AwkMap<Vec<u8>, memmem::Finder<'static>>,
     /// Persistent stdout buffer — shared across record iterations, flushed at file boundaries.
@@ -1711,8 +1620,10 @@ pub struct Runtime {
     pub fpat_ignore_case: bool,
     /// gawk: `RS` longer than one character is a regex delimiter (cached here).
     pub rs_pattern_for_regex: String,
+    /// `IGNORECASE` when `rs_regex_bytes` was compiled.
+    pub rs_regex_ignore_case: bool,
     /// `rs_regex_bytes` field.
-    pub rs_regex_bytes: Option<BytesRegex>,
+    pub rs_regex_bytes: Option<AwkRegex>,
     /// gawk `--sandbox` / `-S`: disallow file redirects, pipes, coprocesses, inet, `system()`.
     pub sandbox: bool,
     /// gawk `-b` / `--characters-as-bytes`: `length` / `substr` / `index` use byte units (otherwise UTF-8 character units).
@@ -1833,7 +1744,7 @@ pub struct Runtime {
 fn read_record_from_stream<R: BufRead>(
     reader: &mut R,
     rs: &str,
-    regex_rs: Option<&BytesRegex>,
+    regex_rs: Option<&AwkRegex>,
     leftover: &mut Vec<u8>,
 ) -> Result<Option<(String, Vec<u8>)>> {
     let mut buf = Vec::new();
@@ -1864,13 +1775,13 @@ fn read_record_from_stream<R: BufRead>(
 /// with Unicode mode off, is exactly that one byte. Valid UTF-8 runs go through
 /// the ordinary rewrite unchanged, so a pattern that is all text behaves exactly
 /// as it did.
-fn translate_awk_re_bytes_to_rust(pat: &[u8]) -> String {
+fn translate_awk_re_bytes_to_rust(pat: &[u8], unicode: bool) -> String {
     match std::str::from_utf8(pat) {
-        Ok(text) => translate_awk_re_to_rust(text),
+        Ok(text) => translate_awk_re_to_rust(text, unicode),
         Err(_) => {
             let mut src = String::with_capacity(pat.len() * 2);
             for chunk in pat.utf8_chunks() {
-                src.push_str(&translate_awk_re_to_rust(chunk.valid()));
+                src.push_str(&translate_awk_re_to_rust(chunk.valid(), unicode));
                 for b in chunk.invalid() {
                     src.push_str(&format!("\\x{b:02x}"));
                 }
@@ -1880,7 +1791,9 @@ fn translate_awk_re_bytes_to_rust(pat: &[u8]) -> String {
     }
 }
 
-fn translate_awk_re_to_rust(pat: &str) -> String {
+/// Rewrite an awk ERE in Rust's syntax. `unicode` widens the named classes
+/// (`[:upper:]`, …) to the whole character set, as a UTF-8 locale does.
+fn translate_awk_re_to_rust(pat: &str, unicode: bool) -> String {
     // Iterate characters, not bytes. Every rule below keys off an ASCII
     // character, but a byte loop that ends in `byte as char` latin-1-widens
     // each half of a multi-byte sequence: `é` (0xC3 0xA9) came out as `Ã©`,
@@ -2053,8 +1966,12 @@ fn translate_awk_re_to_rust(pat: &str) -> String {
                 Some(&kind @ (':' | '.' | '=')) if posix_element_end(&chars, i, kind).is_some() => {
                     let end = posix_element_end(&chars, i, kind).expect("checked");
                     if kind == ':' {
-                        // Rust understands `[:alpha:]` inside a class: copy it.
-                        out.extend(&chars[i..end]);
+                        let name: String = chars[i + 2..end - 2].iter().collect();
+                        match unicode_class(&name).filter(|_| unicode) {
+                            Some(class) => out.push_str(class),
+                            // Rust understands `[:alpha:]` inside a class: copy it.
+                            None => out.extend(&chars[i..end]),
+                        }
                     } else {
                         // A collating element or equivalence class of one
                         // character is that character.
@@ -2099,6 +2016,23 @@ fn translate_awk_re_to_rust(pat: &str) -> String {
         i += 1;
     }
     out
+}
+
+/// What a named class holds in a UTF-8 locale, where gawk asks `iswctype`:
+/// Rust's `[:upper:]` is ASCII only. `None` for the classes that are ASCII
+/// there too, and for names that are not classes.
+fn unicode_class(name: &str) -> Option<&'static str> {
+    match name {
+        "alpha" => Some(r"\p{Alphabetic}"),
+        "upper" => Some(r"\p{Uppercase}"),
+        "lower" => Some(r"\p{Lowercase}"),
+        "alnum" => Some(r"\p{Alphabetic}\p{Nd}"),
+        "punct" => Some(r"\p{Punctuation}\p{Symbol}"),
+        "space" => Some(r"\s"),
+        "print" => Some(r"[^\p{Cc}\p{Cn}\p{Cs}]"),
+        "graph" => Some(r"[^\p{Cc}\p{Cn}\p{Cs}\s]"),
+        _ => None,
+    }
 }
 
 /// The index just past the `]` closing the bracket element that opens at
@@ -2494,6 +2428,7 @@ impl Runtime {
             field_split_by: None,
             fpat_ignore_case: false,
             rs_pattern_for_regex: String::new(),
+            rs_regex_ignore_case: false,
             rs_regex_bytes: None,
             sandbox: false,
             characters_as_bytes: false,
@@ -3003,6 +2938,7 @@ impl Runtime {
             field_split_by,
             fpat_ignore_case: false,
             rs_pattern_for_regex: String::new(),
+            rs_regex_ignore_case: false,
             rs_regex_bytes: None,
             sandbox,
             characters_as_bytes,
@@ -3083,18 +3019,13 @@ impl Runtime {
                 String::from_utf8_lossy(pat)
             ));
         }
-        let translated = translate_awk_re_bytes_to_rust(pat);
-        let mut b = regex::bytes::RegexBuilder::new(&translated);
-        b.unicode(crate::locale_numeric::chars_are_multibyte());
-        b.case_insensitive(ic);
-        b.dot_matches_new_line(true);
-        let re = b.build().map_err(|e| e.to_string())?;
+        let re = compile_awk_regex(pat, ic)?;
         cache.insert(pat.to_vec(), re);
         Ok(())
     }
 
     /// [`Self::regex_ref`] with a byte pattern.
-    pub fn regex_ref_bytes(&self, pat: &[u8]) -> &BytesRegex {
+    pub fn regex_ref_bytes(&self, pat: &[u8]) -> &AwkRegex {
         if self.ignore_case_flag() {
             &self.regex_cache_ci[pat]
         } else {
@@ -3107,7 +3038,7 @@ impl Runtime {
     }
 
     /// Get a cached regex (must call `ensure_regex` first).
-    pub fn regex_ref(&self, pat: &str) -> &BytesRegex {
+    pub fn regex_ref(&self, pat: &str) -> &AwkRegex {
         self.regex_ref_bytes(pat.as_bytes())
     }
 
@@ -3146,22 +3077,22 @@ impl Runtime {
     /// `ensure_rs_regex_bytes` — see implementation for the contract.
     pub fn ensure_rs_regex_bytes(&mut self) -> Result<()> {
         let rs = self.rs_string();
-        if self.rs_pattern_for_regex == rs {
+        let ic = self.ignore_case_flag();
+        if self.rs_pattern_for_regex == rs && self.rs_regex_ignore_case == ic {
             return Ok(());
         }
         self.rs_pattern_for_regex.clear();
         self.rs_pattern_for_regex.push_str(&rs);
-        if rs == "\n" || rs.is_empty() || rs == crate::record_io::CSV_RS {
-            self.rs_regex_bytes = None;
-            return Ok(());
+        self.rs_regex_ignore_case = ic;
+        let is_regex = rs != crate::record_io::CSV_RS && rs.chars().nth(1).is_some();
+        self.rs_regex_bytes = None;
+        if is_regex {
+            if let Some(why) = ere_reject_reason(&rs) {
+                return Err(Error::Runtime(format!("invalid regexp: {why}: /{rs}/")));
+            }
+            self.rs_regex_bytes =
+                Some(compile_awk_regex(rs.as_bytes(), ic).map_err(Error::Runtime)?);
         }
-        if rs.chars().count() <= 1 {
-            self.rs_regex_bytes = None;
-            return Ok(());
-        }
-        self.rs_regex_bytes = Some(
-            BytesRegex::new(&rs).map_err(|e| Error::Runtime(format!("invalid RS regex: {e}")))?,
-        );
         Ok(())
     }
     /// Publish `RT` — the separator text that ended the record just read.
@@ -3918,10 +3849,7 @@ impl Runtime {
     /// work still happens per call. Measured on a `while ((getline l < f) > 0)`
     /// loop over 200 000 records with `RS = "[0-9]"`: 1.98 s of CPU cloning,
     /// against gawk's 0.63 s.
-    fn take_getline_rs_state(
-        &mut self,
-        key: &str,
-    ) -> Result<(String, Option<BytesRegex>, Vec<u8>)> {
+    fn take_getline_rs_state(&mut self, key: &str) -> Result<(String, Option<AwkRegex>, Vec<u8>)> {
         let rs = self.rs_string();
         self.ensure_rs_regex_bytes()?;
         let re = self.rs_regex_bytes.take();
@@ -3936,7 +3864,7 @@ impl Runtime {
     }
 
     /// The other half of [`Self::take_getline_rs_state`].
-    fn restore_getline_rs_state(&mut self, key: &str, re: Option<BytesRegex>, leftover: Vec<u8>) {
+    fn restore_getline_rs_state(&mut self, key: &str, re: Option<AwkRegex>, leftover: Vec<u8>) {
         self.rs_regex_bytes = re;
         match self.getline_leftover.get_mut(key) {
             Some(buf) => *buf = leftover,
@@ -5594,7 +5522,7 @@ fn split_string_impl(
 ///
 /// The pieces are cut from the subject's own bytes, so an element of the target
 /// array holds exactly what the record held there.
-fn split_on_regex_bytes(hay: &[u8], re: &BytesRegex) -> (Vec<AwkStr>, Vec<AwkStr>) {
+fn split_on_regex_bytes(hay: &[u8], re: &AwkRegex) -> (Vec<AwkStr>, Vec<AwkStr>) {
     let cab = crate::format::AWK_CHARS_AS_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     let mut fields = Vec::new();
     let mut seps = Vec::new();
@@ -5619,7 +5547,7 @@ fn split_on_regex_bytes(hay: &[u8], re: &BytesRegex) -> (Vec<AwkStr>, Vec<AwkStr
 /// "abc" "bc" — and `^` only ever matches at the start of the subject.
 pub(crate) fn re_parse_field(
     hay: &[u8],
-    re: &BytesRegex,
+    re: &AwkRegex,
     characters_as_bytes: bool,
     fields: &mut Vec<(u32, u32)>,
     mut seps: Option<&mut Vec<(u32, u32)>>,
@@ -5738,6 +5666,7 @@ impl Clone for Runtime {
             field_split_by: self.field_split_by,
             fpat_ignore_case: self.fpat_ignore_case,
             rs_pattern_for_regex: self.rs_pattern_for_regex.clone(),
+            rs_regex_ignore_case: self.rs_regex_ignore_case,
             rs_regex_bytes: self.rs_regex_bytes.clone(),
             sandbox: self.sandbox,
             characters_as_bytes: self.characters_as_bytes,
@@ -5823,7 +5752,9 @@ impl Drop for Runtime {
 
 #[cfg(test)]
 mod regex_translator_tests {
-    use super::translate_awk_re_to_rust;
+    fn translate_awk_re_to_rust(pat: &str) -> String {
+        super::translate_awk_re_to_rust(pat, false)
+    }
 
     #[test]
     fn passes_through_plain_patterns_unchanged() {

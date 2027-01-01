@@ -1,10 +1,10 @@
 //! Record boundaries for configurable `RS` (newline default, multi-byte separator, paragraph mode,
 //! gawk-style regex `RS` when `RS` is longer than one character).
 
+use crate::awkre::{AwkRegex, Match};
 use crate::error::{Error, Result};
 use crate::runtime::SharedInputReader;
 use memchr::memchr;
-use regex::bytes::Regex as BytesRegex;
 use std::io::BufRead;
 
 /// What [`crate::runtime::Runtime::rs_string`] hands the readers under
@@ -125,7 +125,7 @@ pub fn read_next_record(
     rs: &str,
     out: &mut Vec<u8>,
     rt_sep: &mut Vec<u8>,
-    regex_rs: Option<&BytesRegex>,
+    regex_rs: Option<&AwkRegex>,
     leftover: &mut Vec<u8>,
 ) -> Result<bool> {
     let mut guard = reader
@@ -149,7 +149,7 @@ pub fn read_next_record_from<R: BufRead>(
     rs: &str,
     out: &mut Vec<u8>,
     rt_sep: &mut Vec<u8>,
-    regex_rs: Option<&BytesRegex>,
+    regex_rs: Option<&AwkRegex>,
     leftover: &mut Vec<u8>,
 ) -> Result<bool> {
     out.clear();
@@ -305,34 +305,35 @@ fn read_paragraph_record<R: BufRead>(
 /// and the third kept splitting `abc` into one record per byte: a program has to
 /// give the same answer whether its input arrives on stdin or as a file operand.
 pub fn record_separator_matches<'h>(
-    re: &'h BytesRegex,
+    re: &'h AwkRegex,
     data: &'h [u8],
-) -> impl Iterator<Item = regex::bytes::Match<'h>> + 'h {
-    re.find_iter(data).filter(|m| m.end() > m.start())
+) -> impl Iterator<Item = Match<'h>> + 'h {
+    re.find_iter(data).filter(|m| !m.is_empty())
 }
 
 fn read_until_regex_bytes<R: BufRead>(
     reader: &mut R,
-    re: &BytesRegex,
+    re: &AwkRegex,
     out: &mut Vec<u8>,
     rt_sep: &mut Vec<u8>,
     leftover: &mut Vec<u8>,
 ) -> Result<bool> {
     let mut chunk = [0u8; 4096];
+    let mut at_eof = false;
     loop {
         // Bound in its own statement: the iterator borrows `leftover`, and the
         // drain below needs it mutably.
         let sep = record_separator_matches(re, leftover)
             .next()
-            .map(|m| (m.start(), m.end()));
+            .map(|m| (m.start(), m.end()))
+            .filter(|&(_, me)| at_eof || !re.may_grow(leftover.len() - me));
         if let Some((ms, me)) = sep {
             out.extend_from_slice(&leftover[..ms]);
             rt_sep.extend_from_slice(&leftover[ms..me]);
             leftover.drain(..me);
             return Ok(true);
         }
-        let n = reader.read(&mut chunk).map_err(Error::Io)?;
-        if n == 0 {
+        if at_eof {
             if leftover.is_empty() {
                 return Ok(false);
             }
@@ -340,6 +341,8 @@ fn read_until_regex_bytes<R: BufRead>(
             leftover.clear();
             return Ok(true);
         }
+        let n = reader.read(&mut chunk).map_err(Error::Io)?;
+        at_eof = n == 0;
         leftover.extend_from_slice(&chunk[..n]);
     }
 }
@@ -406,7 +409,7 @@ fn read_until_bytes<R: BufRead>(
 pub fn split_input_into_records<'a>(
     data: &'a [u8],
     rs: &str,
-    regex_rs: Option<&BytesRegex>,
+    regex_rs: Option<&AwkRegex>,
 ) -> Vec<&'a [u8]> {
     if data.is_empty() {
         return Vec::new();
@@ -423,14 +426,17 @@ pub fn split_input_into_records<'a>(
     split_by_delimiter_mmap(data, rs.as_bytes())
 }
 
-fn split_by_regex_mmap<'a>(data: &'a [u8], re: &BytesRegex) -> Vec<&'a [u8]> {
+fn split_by_regex_mmap<'a>(data: &'a [u8], re: &AwkRegex) -> Vec<&'a [u8]> {
     let mut out = Vec::new();
     let mut last = 0usize;
     for m in record_separator_matches(re, data) {
         out.push(&data[last..m.start()]);
         last = m.end();
     }
-    out.push(&data[last..]);
+    // A separator at the very end terminates the last record.
+    if last < data.len() {
+        out.push(&data[last..]);
+    }
     out
 }
 
@@ -662,9 +668,9 @@ mod tests {
     #[test]
     fn split_regex_rs_mmap() {
         let d = b"axxbxx";
-        let re = BytesRegex::new("x+").unwrap();
+        let re = AwkRegex::new("x+", false, true).unwrap();
         let r = split_input_into_records(d, "x+", Some(&re));
-        assert_eq!(r, vec![&b"a"[..], &b"b"[..], &b""[..]]);
+        assert_eq!(r, vec![&b"a"[..], &b"b"[..]]);
     }
 
     #[test]
@@ -703,7 +709,7 @@ mod tests {
     fn read_next_record_regex_rs_reads_every_record() {
         // Regression: prior to the persistent-leftover fix, only the first record was returned.
         let rdr = shared_reader(b"a---b--c-d");
-        let re = BytesRegex::new("-+").unwrap();
+        let re = AwkRegex::new("-+", false, true).unwrap();
         let mut out = Vec::new();
         let mut sep = Vec::new();
         let mut lo = Vec::new();
@@ -737,7 +743,7 @@ mod tests {
         // read this as the single record `abc`. If this regresses the test
         // hangs rather than fails, which is exactly the user-visible symptom.
         let rdr = shared_reader(b"abc");
-        let re = BytesRegex::new("z?").unwrap();
+        let re = AwkRegex::new("z?", false, true).unwrap();
         let (mut out, mut sep, mut lo) = (Vec::new(), Vec::new(), Vec::new());
         assert!(read_next_record(&rdr, "z?", &mut out, &mut sep, Some(&re), &mut lo).unwrap());
         assert_eq!(out, b"abc");
@@ -752,7 +758,7 @@ mod tests {
         // `RS="x*"` can match empty *and* non-empty. Only the real `x` separates,
         // so `aXbxc` is two records — mawk's and one-true-awk's reading.
         let rdr = shared_reader(b"aXbxc");
-        let re = BytesRegex::new("x*").unwrap();
+        let re = AwkRegex::new("x*", false, true).unwrap();
         let (mut out, mut sep, mut lo) = (Vec::new(), Vec::new(), Vec::new());
         assert!(read_next_record(&rdr, "x*", &mut out, &mut sep, Some(&re), &mut lo).unwrap());
         assert_eq!(out, b"aXb");
@@ -770,12 +776,12 @@ mod tests {
         // while the other still produced one record per byte. A program has to
         // answer the same either way, so both are asserted against the same
         // inputs the streaming tests above use.
-        let re = BytesRegex::new("z?").unwrap();
+        let re = AwkRegex::new("z?", false, true).unwrap();
         assert_eq!(
             split_input_into_records(b"abc", "z?", Some(&re)),
             vec![&b"abc"[..]]
         );
-        let re = BytesRegex::new("x*").unwrap();
+        let re = AwkRegex::new("x*", false, true).unwrap();
         assert_eq!(
             split_input_into_records(b"aXbxc", "x*", Some(&re)),
             vec![&b"aXb"[..], &b"c"[..]]
@@ -917,7 +923,7 @@ mod tests {
     #[test]
     fn split_regex_rs_no_match_v12() {
         let d = b"abc";
-        let re = regex::bytes::Regex::new("z+").unwrap();
+        let re = AwkRegex::new("z+", false, true).unwrap();
         let r = split_input_into_records(d, "unused", Some(&re));
         assert_eq!(r, vec![&b"abc"[..]]);
     }
@@ -925,9 +931,9 @@ mod tests {
     #[test]
     fn split_regex_rs_start_match_v12() {
         let d = b"123abc456";
-        let re = regex::bytes::Regex::new("[0-9]+").unwrap();
+        let re = AwkRegex::new("[0-9]+", false, true).unwrap();
         let r = split_input_into_records(d, "unused", Some(&re));
-        assert_eq!(r, vec![&b""[..], &b"abc"[..], &b""[..]]);
+        assert_eq!(r, vec![&b""[..], &b"abc"[..]]);
     }
 
     #[test]
@@ -953,9 +959,8 @@ mod tests {
 
     #[test]
     fn split_regex_rs_v2() {
-        use regex::bytes::Regex;
         let d = b"a1b22c";
-        let re = Regex::new("[0-9]+").unwrap();
+        let re = AwkRegex::new("[0-9]+", false, true).unwrap();
         let r = split_input_into_records(d, "unused", Some(&re));
         assert_eq!(r, vec![&b"a"[..], &b"b"[..], &b"c"[..]]);
     }

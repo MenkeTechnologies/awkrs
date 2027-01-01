@@ -384,3 +384,60 @@ fn environ_assignment_does_not_reach_system() {
     assert_eq!(code, 0, "{stderr}");
     assert_eq!(stdout, "[]\n");
 }
+
+// ── leftmost-longest matching ───────────────────────────────────────────────
+
+/// A regex `RS` match that stops at the end of what has been read so far may
+/// continue in the next block: a separator split across two writes is still one
+/// separator, and the longer alternative still wins.
+#[test]
+fn regex_rs_match_continues_across_reads() {
+    let program = r#"BEGIN{RS="[0-9]+|AB(CD)?"}{print length($0) ":" RT}"#;
+    for (first, second, want) in [
+        ("x".repeat(4095) + "1", "2yy3z", "4095:12\n2:3\n1:\n"),
+        ("xAB".to_string(), "CDy", "1:ABCD\n1:\n"),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_awkrs"))
+            .arg(program)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn awkrs");
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin.write_all(first.as_bytes()).expect("first write");
+        stdin.flush().expect("flush");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        stdin.write_all(second.as_bytes()).expect("second write");
+        drop(stdin);
+        let out = child.wait_with_output().expect("wait");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want);
+    }
+}
+
+/// `RS` is an awk ERE like any other: bracket expressions with a leading `]`,
+/// `IGNORECASE`, and `.` matching a newline (gawk 5.4.1).
+#[test]
+fn regex_rs_uses_awk_regex_syntax() {
+    let show = r#"{printf "%s|", $0}"#;
+    for (begin, input, want) in [
+        (r#"RS="[][]""#, "a[b]c", "a|b|c|"),
+        (r#"IGNORECASE=1;RS="x+""#, "aXXbxxc", "a|b|c|"),
+        (r#"RS="a.""#, "a\n.b", "|.b|"),
+    ] {
+        assert_eq!(ok(&format!("BEGIN{{{begin}}}{show}"), input), want);
+    }
+}
+
+/// In a UTF-8 locale an empty match falls between characters, never inside
+/// one, and the named classes cover letters outside ASCII (gawk 5.4.1).
+#[test]
+fn regex_works_on_characters_in_a_utf8_locale() {
+    let (code, out) = run_awkrs_bytes_locale(
+        "en_US.UTF-8",
+        &[],
+        r#"BEGIN{s="é€x";n=gsub(//,"-",s);print n,s;s="éab";gsub(/a*/,"-",s);print s;print "É"~/^[[:upper:]]$/,"é"~/^[[:alpha:][:digit:]]$/,"é"~/[[:upper:]]/}"#,
+        b"",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(String::from_utf8(out).unwrap(), "4 -é-€-x-\n-é-b-\n1 1 0\n");
+}

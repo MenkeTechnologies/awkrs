@@ -1,10 +1,10 @@
 //! awk builtins: gsub, sub, match, string helpers, math, time (gawk-style), bitwise, sort, typeof.
 
+use crate::awkre::{AwkRegex, Captures};
 use crate::awkstr::AwkStr;
 use crate::error::{Error, Result};
 use crate::runtime::{Runtime, Value};
 use chrono::{Local, TimeZone, Utc};
-use regex::bytes::Regex as BytesRegex;
 use std::cmp::Ordering;
 
 /// Check if a regex pattern is a plain literal (no metacharacters).
@@ -227,8 +227,16 @@ pub fn match_fn(
 ) -> Result<f64> {
     let s = s.as_ref();
     rt.ensure_regex(re_pat).map_err(Error::Runtime)?;
-    let re = rt.regex_ref(re_pat).clone();
-    if let Some(m) = re.find(s) {
+    let re = rt.regex_ref(re_pat);
+    // The subexpressions cost a slower engine, so they are only asked for when
+    // there is an array to put them in.
+    let (found, caps) = if arr_name.is_some() {
+        let caps = re.captures_at(s, 0);
+        (caps.as_ref().and_then(|c| c.get(0)), caps)
+    } else {
+        (re.find(s), None)
+    };
+    if let Some(m) = found {
         // `Match::start`/`len` are byte offsets, but awk reports RSTART and
         // RLENGTH as 1-based *character* positions — the same unit `substr`,
         // `index` and `length` use, and the same unit the `arr[i, "start"]`
@@ -244,7 +252,7 @@ pub fn match_fn(
         rt.vars.insert("RLENGTH".into(), Value::Num(rlength));
         if let Some(a) = arr_name {
             rt.array_delete(a, None);
-            if let Some(caps) = re.captures(s) {
+            if let Some(caps) = caps {
                 // gawk parity: a[0] is the whole match, a[1]..a[n] are
                 // parenthesized subexpressions. Previously awkrs skipped
                 // group 0, so `match(s, /(a)|(b)/, arr)` left arr[0] empty.
@@ -288,7 +296,7 @@ pub fn match_fn(
 }
 
 fn replace_all_awk(
-    re: &BytesRegex,
+    re: &AwkRegex,
     hay: &[u8],
     repl: &[u8],
     repl_has_special: bool,
@@ -318,7 +326,7 @@ fn replace_all_awk(
 /// from matches 2..N (`gensub(/(.)/, "[\\1]", "g", "abc")` produces `[a][][]` in
 /// gawk 5.4, instead of the documented `[a][b][c]`). awkrs implements the
 /// documented per-match capture expansion; do not "fix" this to match the gawk bug.
-fn replace_all_gensub(re: &BytesRegex, hay: &[u8], repl: &[u8]) -> AwkStr {
+fn replace_all_gensub(re: &AwkRegex, hay: &[u8], repl: &[u8]) -> AwkStr {
     let mut out = AwkStr::with_capacity(hay.len());
     let mut last = 0;
     for caps in re.captures_iter(hay) {
@@ -332,7 +340,7 @@ fn replace_all_gensub(re: &BytesRegex, hay: &[u8], repl: &[u8]) -> AwkStr {
 }
 
 /// gensub-specific: replace the Nth occurrence (1-based) with `\N` backref support.
-fn replace_nth_gensub(re: &BytesRegex, hay: &[u8], repl: &[u8], n: usize) -> AwkStr {
+fn replace_nth_gensub(re: &AwkRegex, hay: &[u8], repl: &[u8], n: usize) -> AwkStr {
     if n == 0 {
         return replace_all_gensub(re, hay, repl);
     }
@@ -354,7 +362,7 @@ fn replace_nth_gensub(re: &BytesRegex, hay: &[u8], repl: &[u8], n: usize) -> Awk
 
 /// Expand `&` (whole match) and `\N` (capture group N, 1..=9) backrefs in a
 /// gensub replacement. `\\` is a literal backslash; `\&` is a literal ampersand.
-fn expand_repl_with_caps(repl: &[u8], caps: &regex::bytes::Captures<'_>) -> AwkStr {
+fn expand_repl_with_caps(repl: &[u8], caps: &Captures<'_>) -> AwkStr {
     let matched = caps.get(0).map(|m| m.as_bytes()).unwrap_or(b"");
     let mut out = AwkStr::with_capacity(repl.len() + matched.len());
     let mut i = 0usize;
@@ -417,7 +425,6 @@ pub fn awk_gensub(
         None => rt.record.clone(),
     };
     rt.ensure_regex_bytes(ere).map_err(Error::Runtime)?;
-    let re = rt.regex_ref_bytes(ere).clone();
     let s_ref = s.as_bytes();
     // gawk `do_sub`: a *string* `how` whose first character is `g`/`G` means
     // every match (gensub's backref-aware replacement, `\0`..`\9` and `&`).
@@ -426,7 +433,7 @@ pub fn awk_gensub(
     let global = matches!(how, Value::Str(h) | Value::StrLit(h)
         if matches!(h.as_bytes().first(), Some(b'g' | b'G')));
     if global {
-        return Ok(replace_all_gensub(&re, s_ref, repl));
+        return Ok(replace_all_gensub(rt.regex_ref_bytes(ere), s_ref, repl));
     }
     let n = how.as_number();
     let which = if n >= 1.0 {
@@ -436,7 +443,12 @@ pub fn awk_gensub(
         rt.warn(&format!("gensub: third argument `{shown}' treated as 1"));
         1
     };
-    Ok(replace_nth_gensub(&re, s_ref, repl, which))
+    Ok(replace_nth_gensub(
+        rt.regex_ref_bytes(ere),
+        s_ref,
+        repl,
+        which,
+    ))
 }
 
 /// Replacement-string expansion for `sub` / `gsub`: a port of the copy loop in
@@ -519,9 +531,9 @@ pub fn patsplit(
     // `patsplit` honors `IGNORECASE` like the other regex builtins.
     let mut fields = Vec::new();
     let mut seps = Vec::new();
-    let ok = crate::runtime::with_fpat_regexes(fp, rt.ignore_case_flag(), |alts| {
-        alts.map(|alts| {
-            crate::runtime::fpat_parse_fields(s.as_bytes(), alts, &mut fields, Some(&mut seps))
+    let ok = crate::runtime::with_fpat_regex(fp, rt.ignore_case_flag(), |re| {
+        re.map(|re| {
+            crate::runtime::fpat_parse_fields(s.as_bytes(), re, &mut fields, Some(&mut seps))
         })
     });
     if ok.is_none() {

@@ -133,6 +133,8 @@ dependencies = [
  "rayon",
  "reedline",
  "regex",
+ "regex-automata",
+ "regex-syntax",
  "rkyv",
  "rug",
  "rustc-hash",

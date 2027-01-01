@@ -220,12 +220,16 @@ Columns: **P** = POSIX / universal core, **B** = BSD awk, **M** = mawk, **G** = 
 
 | Topic | awkrs |
 |-------|--------|
-| Engine | Rust `regex` crate (not literal GNU regex copy). |
+| Engine | Rust `regex-automata` with leftmost-longest matching on top (`src/awkre.rs`); not a copy of a GNU matcher. |
+| Which match | **Match** — the longest of the matches that start leftmost, as in every awk, for `match`, `sub`/`gsub`/`gensub`, `split`/`patsplit`, `FS`, `FPAT` and `RS`: `match("foobar", /foo\|foobar/)` sets `RLENGTH` to 6, not 3. gawk's minimal quantifiers (`a+?`) keep the shortest. |
+| Subexpressions (`match` array, `gensub` `\1`) | **Part** — the overall match is always the longest, but when several ways of dividing it among the groups reach that length, awkrs takes the first alternative written and gawk's matcher can choose another: `match("foobar", /(foo\|foobar)(bar)?/, a)` gives `foo` and `bar` here, `foobar` and an empty second group in gawk. |
+| Empty matches | **Match** — `gsub(//, "-", s)` inserts between characters in a UTF-8 locale and between bytes under `-b` or in the C locale. |
 | Interval quantifiers `{m,n}` | Enabled ( `-r` is no-op). |
 | `IGNORECASE` | Supported for split/match contexts that consult runtime. |
 | `.` matches `\n` | **Match** — all built regexes use `dot_matches_new_line(true)` (gawk ERE convention). |
-| Backreferences in patterns (e.g. `(.)\1`) | **No** — Rust regex is linear-time and does not support pattern-side backrefs. (Backrefs in **replacement** text via `gensub` `\1`..`\9` and `&` are supported.) |
-| POSIX character classes (`[[:digit:]]`, etc.) | **Match** |
+| `\1` in a pattern | **Match** — an octal escape, not a backreference, as in the references. (`gensub` replacement text takes `\0`..`\9` and `&`.) |
+| POSIX character classes (`[[:digit:]]`, etc.) | **Match** — in a UTF-8 locale `[:alpha:]`, `[:upper:]`, `[:lower:]`, `[:alnum:]`, `[:punct:]`, `[:space:]`, `[:print:]` and `[:graph:]` cover the whole character set, so `"É" ~ /[[:upper:]]/` is 1; in the C locale and under `-b` they are ASCII. |
+| Regex `RS` | **Match** — the same syntax, `IGNORECASE` and matching rule as `~`. A match near the end of what has been read waits for more input before it is taken (gawk's `rsrescan`), so a separator split across two reads is one separator; a separator that ends the input does not start an extra empty record. |
 | NUL bytes / binary | **Part** (`-b` / `BINMODE` — exercise before relying on). |
 
 ---
