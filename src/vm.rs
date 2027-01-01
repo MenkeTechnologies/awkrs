@@ -684,7 +684,11 @@ impl<'a> VmCtx<'a> {
         match name {
             "OFS" => self.rt.ofs_bytes = val.as_str().into_bytes(),
             "ORS" => self.rt.ors_bytes = val.as_str().into_bytes(),
-            "FS" | "FIELDWIDTHS" | "FPAT" => self.rt.note_split_var_assigned(name),
+            "FS" | "FPAT" => self.rt.note_split_var_assigned(name),
+            "FIELDWIDTHS" => {
+                crate::runtime::parse_fieldwidths(&val.as_str())?;
+                self.rt.note_split_var_assigned(name);
+            }
             // RS / CONVFMT: no cached bytes; next read uses [`Runtime::rs_string`] / CONVFMT lookup.
             _ => {}
         }
@@ -4151,13 +4155,13 @@ pub(crate) fn debugger_leave_sub(ctx: &mut VmCtx<'_>) {
     ctx.rt.debug_call_stack.pop();
 }
 
-/// Run a user function: `vals` by position, and `refs` naming the parameters
-/// bound to an array of the caller (`Uninit` in `vals`).
 /// Host stack a user function call must find free, and the size of the segment
 /// added when it does not. A call costs tens of KiB in an unoptimized build.
 const STACK_RED_ZONE: usize = 512 * 1024;
 const STACK_SEGMENT: usize = 16 * 1024 * 1024;
 
+/// Run a user function: `vals` by position, and `refs` naming the parameters
+/// bound to an array of the caller (`Uninit` in `vals`).
 fn call_user_frame(
     ctx: &mut VmCtx<'_>,
     name: &str,

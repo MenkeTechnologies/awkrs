@@ -469,7 +469,7 @@ pub fn run(bin_name: &str) -> Result<()> {
                     continue;
                 };
                 if let Some((name, value)) = split_assignment_operand(&operand) {
-                    apply_one_assignment(&mut rt, name, value);
+                    apply_one_assignment(&mut rt, name, value)?;
                 }
             }
             rt.argv_next = argv_operand_limit(&rt);
@@ -536,7 +536,7 @@ pub fn run(bin_name: &str) -> Result<()> {
                 // ENDFILE, no FILENAME change, no FNR reset. It only takes
                 // effect at the point it occupies among the file operands.
                 if let Some((name, value)) = split_assignment_operand(&operand) {
-                    apply_one_assignment(&mut rt, name, value);
+                    apply_one_assignment(&mut rt, name, value)?;
                     continue;
                 }
                 // POSIX gives the operand `-` the meaning "standard input", and
@@ -1241,7 +1241,7 @@ pub(crate) fn open_next_primary_operand(rt: &mut Runtime) -> Result<OperandOpen>
             continue;
         };
         if let Some((name, value)) = split_assignment_operand(&operand) {
-            apply_one_assignment(rt, name, value);
+            apply_one_assignment(rt, name, value)?;
             continue;
         }
         rt.vars.insert("ARGIND".into(), Value::Num(arg_idx as f64));
@@ -2503,7 +2503,7 @@ fn apply_assigns(args: &Args, rt: &mut Runtime) -> Result<()> {
                 "`{name}' is not a legal variable name"
             )));
         }
-        apply_one_assignment_bytes(rt, &name, &bytes[eq + 1..]);
+        apply_one_assignment_bytes(rt, &name, &bytes[eq + 1..])?;
     }
     Ok(())
 }
@@ -2603,16 +2603,20 @@ fn is_legal_assignment_name(name: &str) -> bool {
 /// value; `symtab_elem_set` writes the slot when there is one and the map
 /// otherwise, and keeps `OFS` / `ORS` assignments in step with their cached
 /// byte forms.
-fn apply_one_assignment(rt: &mut Runtime, name: &str, value: &str) {
-    apply_one_assignment_bytes(rt, name, value.as_bytes());
+fn apply_one_assignment(rt: &mut Runtime, name: &str, value: &str) -> Result<()> {
+    apply_one_assignment_bytes(rt, name, value.as_bytes())
 }
 
 /// [`apply_one_assignment`] for a value that may hold a byte no `&str` can name.
-fn apply_one_assignment_bytes(rt: &mut Runtime, name: &str, value: &[u8]) {
+fn apply_one_assignment_bytes(rt: &mut Runtime, name: &str, value: &[u8]) -> Result<()> {
     let decoded = crate::lexer::unescape_assignment_value_bytes(value);
     // gawk: `awk::x` names the global `x`.
     let name = crate::namespace::canonical_global_name(name);
+    if name == "FIELDWIDTHS" {
+        crate::runtime::parse_fieldwidths(&decoded.to_str_lossy())?;
+    }
     rt.symtab_elem_set(name, Value::Str(decoded));
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1009,7 +1009,7 @@ pub(crate) fn fpat_parse_fields(
     }
 }
 
-/// A FIELDWIDTHS spec entry: skip `skip` bytes before the field, then take `width` bytes.
+/// A FIELDWIDTHS spec entry: skip `skip` characters before the field, then take `width`.
 /// `width == usize::MAX` means "take everything remaining" (gawk's `*` token).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FieldwidthsSpec {
@@ -1019,36 +1019,83 @@ pub(crate) struct FieldwidthsSpec {
 
 const FIELDWIDTHS_REST: usize = usize::MAX;
 
+/// gawk `set_FIELDWIDTHS`: blank-separated `N`, `SKIP:N` and, last, `*` or
+/// `SKIP:*`, every number in `1..=u32::MAX`. Anything else is fatal there, where
+/// the variable is assigned.
+pub(crate) fn parse_fieldwidths(value: &str) -> crate::error::Result<Vec<FieldwidthsSpec>> {
+    let blank = |c: char| c == ' ' || c == '\t';
+    // C `strtoul` on text with no leading blank: an optional `+`, then digits.
+    let number = |s: &str| {
+        let digits = s.strip_prefix('+').unwrap_or(s);
+        let len = digits.bytes().take_while(u8::is_ascii_digit).count();
+        let n = digits[..len].parse::<u32>().ok().filter(|&n| n > 0)?;
+        Some((n as usize, digits[len..].to_string()))
+    };
+    let mut specs = Vec::new();
+    let mut rest = value.trim_start_matches(blank).to_string();
+    while !rest.is_empty() {
+        let (skip, width) = match number(&rest) {
+            Some((n, after)) if after.starts_with(':') => (n, after[1..].to_string()),
+            _ => (0, rest),
+        };
+        if let Some(after) = width.strip_prefix('*') {
+            if !after.trim_start_matches(blank).is_empty() {
+                return Err(crate::error::Error::Runtime(
+                    "`*' must be the last designator in FIELDWIDTHS".into(),
+                ));
+            }
+            specs.push(FieldwidthsSpec {
+                skip,
+                width: FIELDWIDTHS_REST,
+            });
+            break;
+        }
+        match number(&width) {
+            Some((n, after)) if after.is_empty() || after.starts_with(blank) => {
+                specs.push(FieldwidthsSpec { skip, width: n });
+                rest = after.trim_start_matches(blank).to_string();
+            }
+            _ => {
+                return Err(crate::error::Error::Runtime(format!(
+                    "invalid FIELDWIDTHS value, for field {}, near `{width}'",
+                    specs.len() + 1
+                )));
+            }
+        }
+    }
+    Ok(specs)
+}
+
+/// gawk `fw_parse_field`. Widths count characters in a UTF-8 locale (`utf8`, an
+/// unpaired byte being one), bytes otherwise.
 fn split_fields_fieldwidths(
     record: &[u8],
     specs: &[FieldwidthsSpec],
+    utf8: bool,
     field_ranges: &mut Vec<(u32, u32)>,
 ) {
     field_ranges.clear();
-    if specs.is_empty() {
-        return;
-    }
-    let b = record;
-    let n = b.len();
-    // gawk `fw_parse_field`: an empty record has no fields at all, and the
-    // loop below only starts a field while bytes remain.
-    if n == 0 {
-        return;
-    }
-    let mut pos = 0usize;
+    // Byte offset `n` characters after `from`, or the end of the record.
+    let advance = |from: usize, n: usize| {
+        if !utf8 || n == FIELDWIDTHS_REST {
+            return from.saturating_add(n).min(record.len());
+        }
+        (0..n)
+            .try_fold(from, |at, _| {
+                (at < record.len()).then(|| at + utf8_char_len(&record[at..]))
+            })
+            .unwrap_or(record.len())
+    };
+    // An empty record has no fields at all: a field is only started while bytes
+    // remain.
+    let mut pos = 0;
     for spec in specs {
-        // Skip leading bytes (gawk `skip:width`); cannot read past end.
-        pos = (pos + spec.skip).min(n);
-        let end = if spec.width == FIELDWIDTHS_REST {
-            n
-        } else {
-            (pos + spec.width).min(n)
-        };
-        field_ranges.push((pos as u32, end as u32));
-        pos = end;
-        if pos >= n {
+        if pos >= record.len() {
             break;
         }
+        let start = advance(pos, spec.skip);
+        pos = advance(start, spec.width);
+        field_ranges.push((start as u32, pos as u32));
     }
 }
 
@@ -4299,7 +4346,12 @@ impl Runtime {
             // An empty FIELDWIDTHS falls back to FS. (gawk 5.4 instead splits
             // every record into no fields; awkrs's suite pins the fallback.)
             if let Some(fw) = self.fieldwidths_vec().filter(|fw| !fw.is_empty()) {
-                split_fields_fieldwidths(record, &fw, &mut self.field_ranges);
+                split_fields_fieldwidths(
+                    record,
+                    &fw,
+                    crate::locale_numeric::chars_are_multibyte(),
+                    &mut self.field_ranges,
+                );
                 self.fields.clear();
                 self.fields_dirty = false;
                 return;
@@ -4380,51 +4432,9 @@ impl Runtime {
     }
 
     fn fieldwidths_vec(&self) -> Option<Vec<FieldwidthsSpec>> {
-        let t = self.get_global_var("FIELDWIDTHS")?.as_str();
-        let t = t.trim();
-        if t.is_empty() {
-            return None;
-        }
-        // gawk tokens:
-        //   "N"      → take an N-byte field (skip 0)
-        //   "M:N"    → skip M bytes, then take N bytes
-        //   "*"      → take everything remaining (must be the last token)
-        let mut specs = Vec::new();
-        for tok in t.split_whitespace() {
-            if tok == "*" {
-                specs.push(FieldwidthsSpec {
-                    skip: 0,
-                    width: FIELDWIDTHS_REST,
-                });
-                continue;
-            }
-            if let Some((skip_s, width_s)) = tok.split_once(':') {
-                let skip = skip_s.parse::<usize>().ok()?;
-                if width_s == "*" {
-                    specs.push(FieldwidthsSpec {
-                        skip,
-                        width: FIELDWIDTHS_REST,
-                    });
-                } else {
-                    let width = width_s.parse::<usize>().ok()?;
-                    if width == 0 {
-                        continue;
-                    }
-                    specs.push(FieldwidthsSpec { skip, width });
-                }
-            } else if let Ok(width) = tok.parse::<usize>() {
-                if width == 0 {
-                    continue;
-                }
-                specs.push(FieldwidthsSpec { skip: 0, width });
-            }
-        }
-        if specs.is_empty() {
-            None
-        } else {
-            Some(specs)
-        }
+        parse_fieldwidths(&self.get_global_var("FIELDWIDTHS")?.as_str()).ok()
     }
+
     /// `field` — see implementation for the contract.
     pub fn field(&mut self, i: i32) -> crate::error::Result<Value> {
         if i < 0 {

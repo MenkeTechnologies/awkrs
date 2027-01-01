@@ -460,3 +460,39 @@ fn getline_keeps_bytes_that_are_not_utf8() {
         assert_eq!(out, b"a\xe9b c\na\xe9b c\na\xe9b\nx\xff\ny\xe9z\n");
     }
 }
+
+/// `FIELDWIDTHS` counts characters in a UTF-8 locale and bytes otherwise
+/// (gawk 5.4.1).
+#[test]
+fn fieldwidths_count_characters_in_a_utf8_locale() {
+    let program = r#"BEGIN{FIELDWIDTHS="2 1:2 *"}{print $1 "|" $2 "|" $3}"#;
+    let input = "éàbcdef\n".as_bytes();
+    let run = |locale, args: &[&str]| run_awkrs_bytes_locale(locale, args, program, input);
+    assert_eq!(run("en_US.UTF-8", &[]), (0, "éà|cd|ef\n".into()));
+    assert_eq!(run("C", &[]), (0, b"\xc3\xa9|\xa0b|cdef\n".to_vec()));
+    assert_eq!(run("en_US.UTF-8", &["-b"]), run("C", &[]));
+}
+
+/// A `FIELDWIDTHS` value gawk cannot read is fatal where it is assigned, with
+/// gawk 5.4.1's message; awkrs used to skip the bad entry.
+#[test]
+fn invalid_fieldwidths_is_fatal() {
+    for (value, why) in [
+        ("0", "invalid FIELDWIDTHS value, for field 1, near `0'"),
+        ("3 x", "invalid FIELDWIDTHS value, for field 2, near `x'"),
+        (
+            "1:2:3",
+            "invalid FIELDWIDTHS value, for field 1, near `2:3'",
+        ),
+        ("4294967296", "for field 1, near `4294967296'"),
+        ("* 3", "`*' must be the last designator in FIELDWIDTHS"),
+    ] {
+        let program = format!(r#"BEGIN{{FIELDWIDTHS="{value}"}}"#);
+        let (code, _, stderr) = awk(&[&program], "");
+        assert_eq!(code, 2, "{value}");
+        assert!(stderr.contains(why), "{value}: {stderr}");
+        let (code, _, stderr) = awk(&["-v", &format!("FIELDWIDTHS={value}"), "{print}"], "");
+        assert_eq!(code, 2, "-v {value}");
+        assert!(stderr.contains(why), "-v {value}: {stderr}");
+    }
+}
