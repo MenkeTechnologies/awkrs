@@ -3127,6 +3127,19 @@ impl Runtime {
         &self.memmem_finder_cache[pat]
     }
 
+    /// The storage of the global `name`, created unassigned when missing. A
+    /// parallel worker reads the shared globals; it writes a copy.
+    pub(crate) fn global_slot_mut(&mut self, name: &str) -> &mut Value {
+        if !self.vars.contains_key(name) {
+            let inherited = match self.get_global_var(name) {
+                Some(Value::Array(a)) => Value::Array(a.clone()),
+                _ => Value::Uninit,
+            };
+            self.vars.insert(name.to_string(), inherited);
+        }
+        self.vars.get_mut(name).expect("inserted")
+    }
+
     /// Resolve a global name: per-record overlay, then shared `BEGIN` snapshot.
     #[inline]
     pub fn get_global_var(&self, name: &str) -> Option<&Value> {

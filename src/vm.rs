@@ -32,13 +32,44 @@ struct ForInState {
     keys: Vec<AwkStr>,
     index: usize,
 }
+
+/// A user function's activation: its parameters and locals by name.
+#[derive(Default)]
+struct Frame {
+    vars: AwkMap<String, Value>,
+    /// Parameters bound to an array of the caller (or to an untyped variable,
+    /// which the callee may make one), and where it lives. Such a parameter
+    /// holds `Uninit` in `vars`; [`VmCtx::local`] follows the reference. awk
+    /// passes arrays by reference, so the callee, the caller and every other
+    /// name for the array see each other's changes at once.
+    refs: Vec<(String, Home)>,
+}
+
+/// The storage an array parameter stands for: a variable of a lower frame
+/// (index into `VmCtx::locals`) or a global, and the subscripts down to the
+/// subarray when an element was passed. Never another parameter's reference.
+#[derive(Clone)]
+struct Home {
+    frame: Option<usize>,
+    name: String,
+    path: Vec<Vec<u8>>,
+}
+
+impl Frame {
+    fn home(&self, name: &str) -> Option<&Home> {
+        self.refs.iter().find(|(p, _)| p == name).map(|(_, h)| h)
+    }
+}
+
+static UNINIT: Value = Value::Uninit;
+
 /// `VmCtx` — see fields for the structure layout.
 pub struct VmCtx<'a> {
     /// `cp` field.
     pub cp: &'a CompiledProgram,
     /// `rt` field.
     pub rt: &'a mut Runtime,
-    locals: Vec<AwkMap<String, Value>>,
+    locals: Vec<Frame>,
     in_function: bool,
     print_out: Option<&'a mut Vec<String>>,
     for_in_iters: Vec<ForInState>,
@@ -107,11 +138,97 @@ impl<'a> VmCtx<'a> {
         Ok(())
     }
 
+    /// The innermost function frame's parameter or local `name`, if it binds
+    /// one. An array parameter is followed to the caller's array.
+    fn local(&self, name: &str) -> Option<&Value> {
+        let frame = self.locals.last()?;
+        let Some(home) = frame.home(name) else {
+            return frame.vars.get(name);
+        };
+        // Only an array is shared: a scalar stored there after the call began
+        // is no concern of the parameter.
+        let shared = self.home_value(home);
+        Some(
+            shared
+                .filter(|v| matches!(v, Value::Array(_)))
+                .unwrap_or(&UNINIT),
+        )
+    }
+
+    /// What `home` holds now, or `None` when it does not exist.
+    fn home_value(&self, home: &Home) -> Option<&Value> {
+        let root = match home.frame {
+            Some(i) => self.locals[i].vars.get(&home.name),
+            None => self.rt.get_global_var(&home.name),
+        };
+        home.path.iter().fold(root, |v, key| match v {
+            Some(Value::Array(a)) => a.get_bytes(key),
+            _ => None,
+        })
+    }
+
+    /// [`Self::local`], to store into. Elements deleted on the way down to a
+    /// referenced subarray are created again.
+    fn local_mut(&mut self, name: &str) -> Option<&mut Value> {
+        let (frame, lower) = self.locals.split_last_mut()?;
+        let Some(home) = frame
+            .refs
+            .iter()
+            .position(|(p, _)| p == name)
+            .map(|i| &frame.refs[i].1)
+        else {
+            return frame.vars.get_mut(name);
+        };
+        let mut v = match home.frame {
+            Some(i) => lower[i].vars.get_mut(&home.name)?,
+            None => self.rt.global_slot_mut(&home.name),
+        };
+        for key in &home.path {
+            if matches!(v, Value::Uninit) {
+                *v = Value::Array(AwkArray::new());
+            }
+            let Value::Array(a) = v else { return None };
+            if !a.contains_key_bytes(key) {
+                a.insert_bytes(key, Value::Uninit);
+            }
+            v = a.get_mut_bytes(key)?;
+        }
+        Some(v)
+    }
+
+    /// Where the variable `name` lives when it is an array or still untyped,
+    /// so a call can bind a parameter to it; `None` for a scalar.
+    fn home_of(&self, name: &str) -> Option<Home> {
+        if let Some(frame) = self.locals.last() {
+            if let Some(home) = frame.home(name) {
+                return Some(home.clone());
+            }
+            if let Some(v) = frame.vars.get(name) {
+                return matches!(v, Value::Array(_) | Value::Uninit).then(|| Home {
+                    frame: Some(self.locals.len() - 1),
+                    name: name.to_string(),
+                    path: Vec::new(),
+                });
+            }
+        }
+        // The compiler gives a slot only to a name that is never an array.
+        let shareable = !self.cp.slot_map.contains_key(name)
+            && matches!(
+                self.rt.get_global_var(name),
+                None | Some(Value::Array(_) | Value::Uninit)
+            );
+        shareable.then(|| Home {
+            frame: None,
+            name: name.to_string(),
+            path: Vec::new(),
+        })
+    }
+
     /// A builtin named the global scalar `name` as its target without storing
     /// to it (`sub` with no match, `getline var` at end of input): it is still
     /// referenced, so an untyped slot becomes gawk's "unassigned".
     fn touch_global_scalar(&mut self, name: &str) {
-        let is_local = self.locals.last().is_some_and(|f| f.contains_key(name));
+        let is_local = self.local(name).is_some();
         if let (false, Some(&slot)) = (is_local, self.cp.slot_map.get(name)) {
             self.rt.touch_slot(slot as usize);
         }
@@ -120,10 +237,8 @@ impl<'a> VmCtx<'a> {
     /// Scalar read for locals/slots/globals: [`Cow::Borrowed`] when stored (no clone);
     /// [`Cow::Owned`] for synthesized scalars (`NR`, `NF`, …) or missing globals.
     pub(crate) fn var_value_cow(&mut self, name: &str) -> Cow<'_, Value> {
-        if let Some(frame) = self.locals.last() {
-            if let Some(v) = frame.get(name) {
-                return Cow::Borrowed(v);
-            }
+        if self.local(name).is_some() {
+            return Cow::Borrowed(self.local(name).expect("just checked"));
         }
         if let Some(&slot) = self.cp.slot_map.get(name) {
             return Cow::Borrowed(&self.rt.slots[slot as usize]);
@@ -162,7 +277,7 @@ impl<'a> VmCtx<'a> {
         // name — POSIX array call-by-reference for user functions. A local
         // that is not (yet) an array holds no elements; the global of the same
         // name is out of scope.
-        if let Some(local) = self.locals.last().and_then(|f| f.get(name)) {
+        if let Some(local) = self.local(name) {
             return match local {
                 Value::Array(a) => match a.get(key) {
                     Some(Value::Num(n)) => Value::Num(*n),
@@ -189,7 +304,7 @@ impl<'a> VmCtx<'a> {
         if name == "SYMTAB" {
             return self.rt.symtab_elem_get(&String::from_utf8_lossy(key));
         }
-        if let Some(slot) = self.locals.last_mut().and_then(|f| f.get_mut(name)) {
+        if let Some(slot) = self.local_mut(name) {
             // An unassigned local becomes an array by the read, as a global
             // does; a scalar one was already refused by the caller.
             if matches!(slot, Value::Uninit) {
@@ -217,23 +332,9 @@ impl<'a> VmCtx<'a> {
     /// Returns `Ok(Vec::new())` for unassigned names (gawk parity); a scalar
     /// at the same name is a fatal "`{name}` is not an array".
     fn array_pairs_for_sort(&self, name: &str, fn_name: &str) -> Result<Vec<(AwkStr, Value)>> {
-        if let Some(frame) = self.locals.last() {
-            match frame.get(name) {
-                Some(Value::Array(a)) => {
-                    return Ok(a.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
-                }
-                Some(Value::Uninit) => return Ok(Vec::new()),
-                None => {}
-                Some(_) => {
-                    return Err(Error::Runtime(format!(
-                        "{fn_name}: `{name}` is not an array"
-                    )));
-                }
-            }
-        }
-        match self.rt.get_global_var(name) {
+        match self.local(name).or_else(|| self.rt.get_global_var(name)) {
             Some(Value::Array(a)) => Ok(a.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
-            None => Ok(Vec::new()),
+            None | Some(Value::Uninit) => Ok(Vec::new()),
             _ => Err(Error::Runtime(format!(
                 "{fn_name}: `{name}` is not an array"
             ))),
@@ -251,11 +352,9 @@ impl<'a> VmCtx<'a> {
         for (k, v) in pairs {
             new_map.insert(k, v);
         }
-        if let Some(frame) = self.locals.last_mut() {
-            if let Some(slot) = frame.get_mut(name) {
-                *slot = Value::Array(new_map);
-                return;
-            }
+        if let Some(slot) = self.local_mut(name) {
+            *slot = Value::Array(new_map);
+            return;
         }
         self.rt.vars.insert(name.to_string(), Value::Array(new_map));
     }
@@ -272,17 +371,15 @@ impl<'a> VmCtx<'a> {
         }
         // POSIX array call-by-reference: writes through a function array
         // param go to the current frame, not global vars.
-        if let Some(frame) = self.locals.last_mut() {
-            if let Some(slot) = frame.get_mut(name) {
-                if let Value::Array(a) = slot {
-                    return a.insert_bytes(key, val);
-                }
-                if matches!(slot, Value::Uninit) {
-                    let mut a = crate::runtime::AwkArray::new();
-                    a.insert_bytes(key, val);
-                    *slot = Value::Array(a);
-                    return None;
-                }
+        if let Some(slot) = self.local_mut(name) {
+            if let Value::Array(a) = slot {
+                return a.insert_bytes(key, val);
+            }
+            if matches!(slot, Value::Uninit) {
+                let mut a = crate::runtime::AwkArray::new();
+                a.insert_bytes(key, val);
+                *slot = Value::Array(a);
+                return None;
             }
         }
         self.rt.array_set_bytes(name, key, val)
@@ -290,7 +387,7 @@ impl<'a> VmCtx<'a> {
 
     /// [`Self::array_elem_get`] with a byte subscript.
     fn array_elem_get_bytes(&mut self, name: &str, key: &[u8]) -> Value {
-        if let Some(local) = self.locals.last().and_then(|f| f.get(name)) {
+        if let Some(local) = self.local(name) {
             return match local {
                 Value::Array(a) => a.get_bytes(key).cloned().unwrap_or(Value::Uninit),
                 _ => Value::Uninit,
@@ -306,18 +403,16 @@ impl<'a> VmCtx<'a> {
         }
         // POSIX array call-by-reference: writes through a function array
         // param go to the current frame, not global vars.
-        if let Some(frame) = self.locals.last_mut() {
-            if let Some(slot) = frame.get_mut(name) {
-                if let Value::Array(a) = slot {
-                    a.insert_str(key, val);
-                    return;
-                }
-                if matches!(slot, Value::Uninit) {
-                    let mut a = crate::runtime::AwkArray::new();
-                    a.insert_str(key, val);
-                    *slot = Value::Array(a);
-                    return;
-                }
+        if let Some(slot) = self.local_mut(name) {
+            if let Value::Array(a) = slot {
+                a.insert_str(key, val);
+                return;
+            }
+            if matches!(slot, Value::Uninit) {
+                let mut a = crate::runtime::AwkArray::new();
+                a.insert_str(key, val);
+                *slot = Value::Array(a);
+                return;
             }
         }
         self.rt.array_set_str(name, key, val);
@@ -333,11 +428,7 @@ impl<'a> VmCtx<'a> {
     /// update the caller's array. A local array (`function f(  loc)`) leaked
     /// the same way and accumulated across calls.
     fn array_field_add_delta(&mut self, name: &str, field: i32, delta: f64) -> Result<()> {
-        if !self
-            .locals
-            .last()
-            .is_some_and(|frame| frame.contains_key(name))
-        {
+        if self.local(name).is_none() {
             self.rt.array_field_add_delta(name, field, delta);
             return Ok(());
         }
@@ -360,20 +451,18 @@ impl<'a> VmCtx<'a> {
         }
         // POSIX array call-by-reference: writes through a function array
         // param go to the current frame, not global vars.
-        if let Some(frame) = self.locals.last_mut() {
-            if let Some(slot) = frame.get_mut(name) {
-                if let Value::Array(a) = slot {
-                    a.insert(key, val);
-                    return;
-                }
-                // If the local was uninit (no value yet), promote to an
-                // array — POSIX allows lazy array creation.
-                if matches!(slot, Value::Uninit) {
-                    let mut a = crate::runtime::AwkArray::new();
-                    a.insert(key, val);
-                    *slot = Value::Array(a);
-                    return;
-                }
+        if let Some(slot) = self.local_mut(name) {
+            if let Value::Array(a) = slot {
+                a.insert(key, val);
+                return;
+            }
+            // If the local was uninit (no value yet), promote to an
+            // array — POSIX allows lazy array creation.
+            if matches!(slot, Value::Uninit) {
+                let mut a = crate::runtime::AwkArray::new();
+                a.insert(key, val);
+                *slot = Value::Array(a);
+                return;
             }
         }
         self.rt.array_set(name, key, val);
@@ -394,7 +483,7 @@ impl<'a> VmCtx<'a> {
     /// array" (`split: second argument is not an array`).
     fn bind_array_arg(&mut self, name: &str, func: &str, nth: &str) -> Result<String> {
         let not_array = || Error::Runtime(format!("{func}: {nth} argument is not an array"));
-        if let Some(slot) = self.locals.last_mut().and_then(|f| f.get_mut(name)) {
+        if let Some(slot) = self.local_mut(name) {
             let v = match mem::replace(slot, Value::Uninit) {
                 Value::Uninit => Value::Array(AwkArray::new()),
                 a @ Value::Array(_) => a,
@@ -435,8 +524,8 @@ impl<'a> VmCtx<'a> {
             .vars
             .remove(bound)
             .unwrap_or_else(|| Value::Array(AwkArray::new()));
-        if let Some(frame) = self.locals.last_mut() {
-            frame.insert(name.to_string(), v);
+        if let Some(slot) = self.local_mut(name) {
+            *slot = v;
         }
     }
 
@@ -478,13 +567,10 @@ impl<'a> VmCtx<'a> {
         // A parameter array honors `PROCINFO["sorted_in"]` exactly as a global
         // one does; its keys used to come back in hash order.
         let rt = &*self.rt;
-        let frame_keys: Option<Vec<AwkStr>> = self.locals.last().and_then(|frame| {
-            if let Some(Value::Array(a)) = frame.get(name) {
-                Some(rt.for_in_keys_of(a))
-            } else {
-                None
-            }
-        });
+        let frame_keys: Option<Vec<AwkStr>> = match self.local(name) {
+            Some(Value::Array(a)) => Some(rt.for_in_keys_of(a)),
+            _ => None,
+        };
 
         if let SortedInMode::CustomFn(fname) = sorted_in_mode(self.rt) {
             if name == "SYMTAB" {
@@ -555,12 +641,19 @@ impl<'a> VmCtx<'a> {
         // compound (`+=`), increment and `for (k in …)` loop-variable paths,
         // which all funnel through this one function, are covered too.
         val.reject_if_array_scalar()?;
+        let bound_by_ref = self.locals.last().is_some_and(|f| !f.refs.is_empty());
+        if bound_by_ref && matches!(self.local(name), Some(Value::Array(_))) {
+            return Err(array_in_scalar_context(name));
+        }
         if let Some(frame) = self.locals.last_mut() {
-            if let Some(v) = frame.get_mut(name) {
+            if let Some(v) = frame.vars.get_mut(name) {
                 if matches!(v, Value::Array(_)) {
                     return Err(array_in_scalar_context(name));
                 }
                 *v = val;
+                // A parameter bound to an untyped variable of the caller is
+                // the callee's own scalar from its first assignment on.
+                frame.refs.retain(|(p, _)| p != name);
                 return Ok(());
             }
         }
@@ -642,7 +735,7 @@ impl<'a> VmCtx<'a> {
     /// as `"untyped"`; awkrs has no value for that state and leaves the element
     /// absent, so `length(arr)` does not count it.
     fn typeof_array_elem(&mut self, name: &str, key: &str) -> &'static str {
-        if let Some(slot) = self.locals.last_mut().and_then(|f| f.get_mut(name)) {
+        if let Some(slot) = self.local_mut(name) {
             if matches!(slot, Value::Uninit) {
                 *slot = Value::Array(AwkArray::new());
             }
@@ -666,10 +759,8 @@ impl<'a> VmCtx<'a> {
             "FILENAME" => return Value::Str("string".into()),
             _ => {}
         }
-        if let Some(frame) = self.locals.last() {
-            if let Some(v) = frame.get(name) {
-                return Value::StrLit(builtins::awk_typeof_value(v).into());
-            }
+        if let Some(v) = self.local(name) {
+            return Value::StrLit(builtins::awk_typeof_value(v).into());
         }
         if let Some(&slot) = self.cp.slot_map.get(name) {
             let s = slot as usize;
@@ -707,20 +798,18 @@ fn set_default_split_edge_seps(rt: &mut Runtime, seps: &str, s: &[u8], n: usize)
 /// as `1..n` in sorted order, and return `n`.
 fn exec_asort(
     ctx: &mut VmCtx<'_>,
-    src: u32,
-    dest: Option<u32>,
+    src: &str,
+    dest: Option<&str>,
     how: Option<Value>,
     by_value: bool,
 ) -> Result<f64> {
     let fn_name = if by_value { "asort" } else { "asorti" };
-    let src_name = ctx.cp.strings.get(src).to_string();
-    let dest_name = dest.map(|i| ctx.cp.strings.get(i).to_string());
-    if src_name.is_empty() {
+    if src.is_empty() {
         return Err(Error::Runtime(format!(
             "0 is invalid as number of arguments for {fn_name}"
         )));
     }
-    let mut pairs = ctx.array_pairs_for_sort(&src_name, fn_name)?;
+    let mut pairs = ctx.array_pairs_for_sort(src, fn_name)?;
     order_sort_pairs(ctx, &mut pairs, how, by_value)?;
     let n = pairs.len() as f64;
     let reindexed: Vec<(String, Value)> = pairs
@@ -732,8 +821,7 @@ fn exec_asort(
             (format!("{}", i + 1), out)
         })
         .collect();
-    let target = dest_name.as_deref().unwrap_or(&src_name);
-    ctx.array_replace(target, reindexed);
+    ctx.array_replace(dest.unwrap_or(src), reindexed);
     Ok(n)
 }
 
@@ -1467,6 +1555,14 @@ fn execute_chunk(chunk: &Chunk, ctx: &mut VmCtx<'_>) -> Result<VmSignal> {
             Op::GetVar(idx) => {
                 let name = ctx.str_ref(idx).to_string();
                 let v = ctx.get_var(name.as_str());
+                ctx.push(v);
+            }
+            Op::GetVarArg(idx) => {
+                let name = ctx.str_ref(idx).to_string();
+                let v = match ctx.var_value_cow(&name) {
+                    Cow::Borrowed(Value::Array(_)) => Value::Uninit,
+                    v => v.into_owned(),
+                };
                 ctx.push(v);
             }
             Op::SetVar(idx) => {
@@ -2272,7 +2368,7 @@ fn execute_chunk(chunk: &Chunk, ctx: &mut VmCtx<'_>) -> Result<VmSignal> {
             }
             Op::CallIndirect(argc) => {
                 let name = ctx.pop().into_string();
-                match exec_call_builtin(ctx, &name, argc) {
+                match exec_call_indirect(ctx, &name, argc) {
                     Ok(()) => {}
                     Err(e) => return exit_signal_or(e),
                 }
@@ -2391,116 +2487,31 @@ fn execute_chunk(chunk: &Chunk, ctx: &mut VmCtx<'_>) -> Result<VmSignal> {
 
             // ── Split ───────────────────────────────────────────────────
             Op::Split { arr, has_fs, seps } => {
-                // A regex *literal* separator (`split(s, a, /re/)`) is always a
-                // regex; only a string separator goes through the FS shorthands
-                // (" " = whitespace runs, single char = literal).
-                let mut fs_is_regex = false;
-                let fs = if has_fs {
-                    let v = ctx.pop();
-                    fs_is_regex = matches!(v, Value::Regexp(_));
-                    ctx.rt.value_to_str_convfmt(&v).into_owned()
-                } else {
-                    ctx.rt
-                        .vars
-                        .get("FS")
-                        .map(|v| ctx.rt.value_to_str_convfmt(v).into_owned())
-                        .unwrap_or_else(|| " ".into())
-                };
-                // The subject goes in as bytes: an element of the target array
-                // must hold exactly what the record held at that position.
-                let s = {
-                    let v = ctx.pop();
-                    ctx.rt.value_to_bytes_convfmt(&v).into_owned()
-                };
-                let arr_name = ctx.str_ref(arr).to_string();
-                let seps_name = seps.map(|i| ctx.str_ref(i).to_string());
-                let (arr_bound, seps_bound) =
-                    ctx.bind_split_arrays("split", &arr_name, seps_name.as_deref())?;
-                // All three references abort on a separator that is not a valid
-                // ERE; awkrs used to split on it literally instead.
-                crate::runtime::check_ere_separator(&fs).map_err(Error::Runtime)?;
-                let ic = ctx.rt.ignore_case_flag();
-                // gawk `do_split`: under `--csv`, `split(s, a)` with the default
-                // separator parses `s` as a CSV record (`comma_parse_field`).
-                let (parts, seps_vec) = if !has_fs && ctx.rt.csv_mode {
-                    let mut spans = Vec::new();
-                    (
-                        crate::runtime::split_csv_gawk_fields(&s, &mut spans),
-                        Vec::new(),
-                    )
-                } else if fs.is_empty() && ctx.rt.characters_as_bytes {
-                    // Byte mode: every byte is a character, so each is a field.
-                    let parts: Vec<AwkStr> = s.iter().map(|b| AwkStr::from(&[*b][..])).collect();
-                    let seps = vec![AwkStr::new(); parts.len().saturating_sub(1)];
-                    (parts, seps)
-                } else if fs_is_regex {
-                    crate::runtime::split_string_with_seps_regex(&s, &fs, ic)
-                } else {
-                    crate::runtime::split_string_with_seps(&s, &fs, ic)
-                };
-                let n = parts.len();
-                ctx.rt.split_into_array(&arr_bound, &parts);
-                ctx.unbind_array_arg(&arr_name, &arr_bound);
-                if let (Some(name), Some(bound)) = (seps_name, seps_bound) {
-                    ctx.rt.split_into_array(&bound, &seps_vec);
-                    if !fs_is_regex && fs == " " {
-                        set_default_split_edge_seps(ctx.rt, &bound, &s, n);
-                    }
-                    ctx.unbind_array_arg(&name, &bound);
-                }
-                ctx.push(Value::Num(n as f64));
+                let fs = has_fs.then(|| ctx.pop());
+                let s = ctx.pop();
+                let arr = ctx.str_ref(arr).to_string();
+                let seps = seps.map(|i| ctx.str_ref(i).to_string());
+                let n = exec_split(ctx, &s, &arr, fs, seps.as_deref())?;
+                ctx.push(Value::Num(n));
             }
 
             // ── Patsplit ────────────────────────────────────────────────
             Op::Patsplit { arr, has_fp, seps } => {
-                let fp = if has_fp {
-                    let v = ctx.pop();
-                    Some(ctx.rt.value_to_str_convfmt(&v).into_owned())
-                } else {
-                    None
-                };
-                let s = {
-                    let v = ctx.pop();
-                    ctx.rt.value_to_str_convfmt(&v).into_owned()
-                };
-                let arr_name = ctx.str_ref(arr).to_string();
-                let seps_name = seps.map(|i| ctx.str_ref(i).to_string());
-                let (arr_bound, seps_bound) =
-                    ctx.bind_split_arrays("patsplit", &arr_name, seps_name.as_deref())?;
-                let n = builtins::patsplit(
-                    ctx.rt,
-                    &s,
-                    &arr_bound,
-                    fp.as_deref(),
-                    seps_bound.as_deref(),
-                )?;
-                ctx.unbind_array_arg(&arr_name, &arr_bound);
-                if let (Some(name), Some(bound)) = (seps_name, seps_bound) {
-                    ctx.unbind_array_arg(&name, &bound);
-                }
+                let fp = has_fp.then(|| ctx.pop());
+                let s = ctx.pop();
+                let arr = ctx.str_ref(arr).to_string();
+                let seps = seps.map(|i| ctx.str_ref(i).to_string());
+                let n = exec_patsplit(ctx, &s, &arr, fp, seps.as_deref())?;
                 ctx.push(Value::Num(n));
             }
 
             // ── Match builtin ───────────────────────────────────────────
             Op::MatchBuiltin { arr } => {
-                let re = {
-                    let v = ctx.pop();
-                    ctx.rt.value_to_str_convfmt(&v).into_owned()
-                };
-                let s = {
-                    let v = ctx.pop();
-                    ctx.rt.value_to_bytes_convfmt(&v).into_owned()
-                };
-                let arr_name = arr.map(|i| ctx.str_ref(i).to_string());
-                let bound = match &arr_name {
-                    Some(name) => Some(ctx.bind_array_arg(name, "match", "third")?),
-                    None => None,
-                };
-                let r = builtins::match_fn(ctx.rt, &s, &re, bound.as_deref())?;
-                if let (Some(name), Some(bound)) = (arr_name, bound) {
-                    ctx.unbind_array_arg(&name, &bound);
-                }
-                ctx.push(Value::Num(r));
+                let re = ctx.pop();
+                let s = ctx.pop();
+                let arr = arr.map(|i| ctx.str_ref(i).to_string());
+                let n = exec_match(ctx, &s, &re, arr.as_deref())?;
+                ctx.push(Value::Num(n));
             }
 
             // ── ForIn ───────────────────────────────────────────────────
@@ -2546,12 +2557,16 @@ fn execute_chunk(chunk: &Chunk, ctx: &mut VmCtx<'_>) -> Result<VmSignal> {
             }
             Op::Asort { src, dest, how } => {
                 let how = how.then(|| ctx.pop());
-                let n = exec_asort(ctx, src, dest, how, true)?;
+                let src = ctx.str_ref(src).to_string();
+                let dest = dest.map(|i| ctx.str_ref(i).to_string());
+                let n = exec_asort(ctx, &src, dest.as_deref(), how, true)?;
                 ctx.push(Value::Num(n));
             }
             Op::Asorti { src, dest, how } => {
                 let how = how.then(|| ctx.pop());
-                let n = exec_asort(ctx, src, dest, how, false)?;
+                let src = ctx.str_ref(src).to_string();
+                let dest = dest.map(|i| ctx.str_ref(i).to_string());
+                let n = exec_asort(ctx, &src, dest.as_deref(), how, false)?;
                 ctx.push(Value::Num(n));
             }
 
@@ -2814,7 +2829,13 @@ fn build_debug_snapshot(ctx: &VmCtx<'_>, line: usize) -> crate::dap::PauseSnapsh
     let locals: Vec<(String, &Value)> = ctx
         .locals
         .last()
-        .map(|frame| frame.iter().map(|(k, v)| (k.clone(), v)).collect())
+        .map(|frame| {
+            frame
+                .vars
+                .keys()
+                .filter_map(|k| Some((k.clone(), ctx.local(k)?)))
+                .collect()
+        })
         .unwrap_or_default();
 
     // Globals: user scalars live in slots (by name via symtab_slot_map);
@@ -2914,15 +2935,13 @@ fn array_in_scalar_context(name: &str) -> Error {
 /// `x' as an array". Checks local frames first (function array-by-reference),
 /// then globals.
 fn check_array_target(ctx: &VmCtx<'_>, name: &str) -> Result<()> {
-    if let Some(frame) = ctx.locals.last() {
-        match frame.get(name) {
-            Some(Value::Array(_) | Value::Uninit) => return Ok(()),
-            None => {}
-            Some(_) => {
-                return Err(Error::Runtime(format!(
-                    "attempt to use scalar `{name}' as an array"
-                )));
-            }
+    match ctx.local(name) {
+        Some(Value::Array(_) | Value::Uninit) => return Ok(()),
+        None => {}
+        Some(_) => {
+            return Err(Error::Runtime(format!(
+                "attempt to use scalar parameter `{name}' as an array"
+            )));
         }
     }
     match ctx.rt.get_global_var(name) {
@@ -3857,138 +3876,253 @@ fn exec_call_user(ctx: &mut VmCtx<'_>, name: &str, argc: u16) -> Result<()> {
     Ok(())
 }
 
-/// POSIX array call-by-reference for user functions. Stack layout (top-down):
-/// `[name_argc, …, name_1, val_argc, …, val_1]`. Each `name_i` is the
-/// caller-side variable name (or `""` for non-Var args). After the call,
-/// any frame parameter that holds a `Value::Array` is propagated back to
-/// the caller's variable with the matching name. Scalars are discarded
-/// (awk passes scalars by value).
+/// Call a user function with the stack laid out as for
+/// [`Op::CallUserBindArrays`], binding each parameter whose argument names an
+/// array to that array.
 fn exec_call_user_bind_arrays(ctx: &mut VmCtx<'_>, name: &str, argc: u16) -> Result<()> {
-    let argc = argc as usize;
-    let total = argc * 2;
-    let start = ctx.stack.len() - total;
-
-    // Element arguments that turned out to hold scalars need no write-back:
-    // when nothing else does either, take the plain call path, decided on the
-    // stack before anything is moved or allocated.
-    let (name_vals, arg_vals) = ctx.stack[start..].split_at(argc);
-    let writeback = name_vals.iter().zip(arg_vals).any(|(n, v)| {
-        let n: &[u8] = match n {
-            Value::Str(s) | Value::StrLit(s) => s.as_bytes(),
-            _ => b"",
-        };
-        !n.is_empty() && (n != ELEM_REF_MARKER.as_bytes() || matches!(v, Value::Array(_)))
-    });
-    if !writeback {
-        let vals: Vec<Value> = ctx.stack.drain(start + argc..).collect();
-        ctx.stack.truncate(start);
-        if !ctx.rt.intercepts.is_empty() {
-            if let Some(v) = run_user_intercepts(ctx, name, &vals)? {
-                ctx.push(v);
-                return Ok(());
-            }
-        }
-        let result = exec_call_user_inner(ctx, name, vals)?;
-        ctx.push(result);
-        return Ok(());
-    }
-
-    // drain returns values in stack order (bottom→top); names come first.
-    let mut all: Vec<Value> = ctx.stack.drain(start..).collect();
-    let mut vals: Vec<Value> = all.split_off(argc);
-    let names: Vec<String> = all.into_iter().map(|v| v.into_string()).collect();
-
-    // gawk arrays of arrays: an element argument that holds (or may become) a
-    // subarray arrives as a reference; pass the element and remember where it
-    // lives so an array the callee leaves in the parameter is written back.
-    // Allocated only when an element reference is present.
-    let mut elem_refs: Vec<Option<(String, Vec<Vec<u8>>)>> = Vec::new();
-    for (i, caller_name) in names.iter().enumerate() {
-        if caller_name != ELEM_REF_MARKER {
-            continue;
-        }
-        if let Value::Array(r) = &vals[i] {
-            let (arr, keys) = decode_elem_ref(r);
-            let (key, path) = keys
-                .split_last()
-                .expect("element reference has a subscript");
-            vals[i] = if path.is_empty() {
-                ctx.elem_any_flat(&arr, key)?
-            } else {
-                ctx.elem_any(&arr, path, key)?
-            };
-            if elem_refs.is_empty() {
-                elem_refs.resize(argc, None);
-            }
-            elem_refs[i] = Some((arr, keys));
+    let (names, mut vals) = pop_by_ref_args(ctx, argc);
+    let cp = ctx.cp;
+    let params = match cp.functions.get(name) {
+        Some(f) => f.params.as_slice(),
+        None => return Err(Error::Runtime(format!("unknown function `{name}`"))),
+    };
+    let mut refs = Vec::new();
+    for ((arg, val), param) in names.iter().zip(&mut vals).zip(params) {
+        if let Some(home) = arg_home(ctx, arg, val) {
+            *val = Value::Uninit;
+            refs.push((param.clone(), home));
         }
     }
-
-    // AOP join point (same as `exec_call_user`). When advice fully handles the
-    // call, array-by-reference write-back is skipped — the advice controls the
-    // invocation. The common scalar-argument path is unaffected.
+    // AOP join point (same as `exec_call_user`). Advice receives the argument
+    // values, so arrays are copied for it, and it controls the invocation: a
+    // change the callee makes does not reach the caller's array.
     if !ctx.rt.intercepts.is_empty() {
-        if let Some(v) = run_user_intercepts(ctx, name, &vals)? {
+        let mut shown = vals.clone();
+        for (param, home) in &refs {
+            let i = params.iter().position(|p| p == param).expect("bound above");
+            shown[i] = ctx.home_value(home).cloned().unwrap_or(Value::Uninit);
+        }
+        if let Some(v) = run_user_intercepts(ctx, name, &shown)? {
             ctx.push(v);
             return Ok(());
         }
     }
-
-    let param_names: Vec<String> = ctx
-        .cp
-        .functions
-        .get(name)
-        .ok_or_else(|| Error::Runtime(format!("unknown function `{name}`")))?
-        .params
-        .clone();
-
-    let (result, frame_after) = exec_call_user_inner_with_frame(ctx, name, vals)?;
-
-    for (i, caller_name) in names.iter().enumerate() {
-        if caller_name.is_empty() {
-            continue;
-        }
-        let Some(param_name) = param_names.get(i) else {
-            continue;
-        };
-        if caller_name == ELEM_REF_MARKER {
-            if let (Some(Some((arr, keys))), Some(v @ Value::Array(_))) =
-                (elem_refs.get(i), frame_after.get(param_name))
-            {
-                let (key, path) = keys
-                    .split_last()
-                    .expect("element reference has a subscript");
-                if path.is_empty() {
-                    ctx.array_elem_set_bytes(arr, key, v.clone());
-                } else {
-                    ctx.subarray_mut(arr, path)?.insert_bytes(key, v.clone());
-                }
-            }
-            continue;
-        }
-        if let Some(v) = frame_after.get(param_name) {
-            if matches!(v, Value::Array(_)) {
-                // Frame-aware write-back: a caller that is itself a function
-                // and binds the name as a parameter or local gets it in its
-                // own frame; otherwise the name is the global.
-                match ctx.locals.last_mut() {
-                    Some(frame) if frame.contains_key(caller_name.as_str()) => {
-                        frame.insert(caller_name.clone(), v.clone());
-                    }
-                    _ => {
-                        ctx.rt.vars.insert(caller_name.clone(), v.clone());
-                    }
-                }
-            }
-        }
-    }
-
+    let result = call_user_frame(ctx, name, vals, refs)?;
     ctx.push(result);
     Ok(())
 }
 
-/// Same as [`exec_call_user_inner`] but returns the final function frame
-/// alongside the result so the caller can write array params back.
+/// `@name(args)`: a user function, else a builtin that takes values.
+fn exec_call_indirect(ctx: &mut VmCtx<'_>, name: &str, argc: u16) -> Result<()> {
+    if ctx.cp.functions.contains_key(name) {
+        return exec_call_user_bind_arrays(ctx, name, argc);
+    }
+    let (names, mut vals) = pop_by_ref_args(ctx, argc);
+    if let Some(r) = indirect_array_builtin(ctx, name, &names, &vals)? {
+        ctx.push(r);
+        return Ok(());
+    }
+    for (arg, val) in names.iter().zip(&mut vals) {
+        if let Some(home) = arg_home(ctx, arg, val) {
+            *val = ctx.home_value(&home).cloned().unwrap_or(Value::Uninit);
+        }
+    }
+    ctx.stack.append(&mut vals);
+    exec_call_builtin(ctx, name, argc)
+}
+
+/// `split(s, arr [, fs [, seps]])`; the arrays are given by name.
+fn exec_split(
+    ctx: &mut VmCtx<'_>,
+    s: &Value,
+    arr: &str,
+    fs: Option<Value>,
+    seps: Option<&str>,
+) -> Result<f64> {
+    // A regex *literal* separator (`split(s, a, /re/)`) is always a
+    // regex; only a string separator goes through the FS shorthands
+    // (" " = whitespace runs, single char = literal).
+    let mut fs_is_regex = false;
+    let has_fs = fs.is_some();
+    let fs = if let Some(v) = fs {
+        fs_is_regex = matches!(v, Value::Regexp(_));
+        ctx.rt.value_to_str_convfmt(&v).into_owned()
+    } else {
+        ctx.rt
+            .vars
+            .get("FS")
+            .map(|v| ctx.rt.value_to_str_convfmt(v).into_owned())
+            .unwrap_or_else(|| " ".into())
+    };
+    // The subject goes in as bytes: an element of the target array
+    // must hold exactly what the record held at that position.
+    let s = ctx.rt.value_to_bytes_convfmt(s).into_owned();
+    let (arr_bound, seps_bound) = ctx.bind_split_arrays("split", arr, seps)?;
+    // All three references abort on a separator that is not a valid
+    // ERE; awkrs used to split on it literally instead.
+    crate::runtime::check_ere_separator(&fs).map_err(Error::Runtime)?;
+    let ic = ctx.rt.ignore_case_flag();
+    // gawk `do_split`: under `--csv`, `split(s, a)` with the default
+    // separator parses `s` as a CSV record (`comma_parse_field`).
+    let (parts, seps_vec) = if !has_fs && ctx.rt.csv_mode {
+        let mut spans = Vec::new();
+        (
+            crate::runtime::split_csv_gawk_fields(&s, &mut spans),
+            Vec::new(),
+        )
+    } else if fs.is_empty() && ctx.rt.characters_as_bytes {
+        // Byte mode: every byte is a character, so each is a field.
+        let parts: Vec<AwkStr> = s.iter().map(|b| AwkStr::from(&[*b][..])).collect();
+        let seps = vec![AwkStr::new(); parts.len().saturating_sub(1)];
+        (parts, seps)
+    } else if fs_is_regex {
+        crate::runtime::split_string_with_seps_regex(&s, &fs, ic)
+    } else {
+        crate::runtime::split_string_with_seps(&s, &fs, ic)
+    };
+    let n = parts.len();
+    ctx.rt.split_into_array(&arr_bound, &parts);
+    ctx.unbind_array_arg(arr, &arr_bound);
+    if let (Some(name), Some(bound)) = (seps, seps_bound) {
+        ctx.rt.split_into_array(&bound, &seps_vec);
+        if !fs_is_regex && fs == " " {
+            set_default_split_edge_seps(ctx.rt, &bound, &s, n);
+        }
+        ctx.unbind_array_arg(name, &bound);
+    }
+    Ok(n as f64)
+}
+
+/// `patsplit(s, arr [, fieldpat [, seps]])`; the arrays are given by name.
+fn exec_patsplit(
+    ctx: &mut VmCtx<'_>,
+    s: &Value,
+    arr: &str,
+    fp: Option<Value>,
+    seps: Option<&str>,
+) -> Result<f64> {
+    let fp = fp.map(|v| ctx.rt.value_to_str_convfmt(&v).into_owned());
+    let s = ctx.rt.value_to_str_convfmt(s).into_owned();
+    let (arr_bound, seps_bound) = ctx.bind_split_arrays("patsplit", arr, seps)?;
+    let n = builtins::patsplit(ctx.rt, &s, &arr_bound, fp.as_deref(), seps_bound.as_deref())?;
+    ctx.unbind_array_arg(arr, &arr_bound);
+    if let (Some(name), Some(bound)) = (seps, seps_bound) {
+        ctx.unbind_array_arg(name, &bound);
+    }
+    Ok(n)
+}
+
+/// `match(s, re [, arr])`; the array is given by name.
+fn exec_match(ctx: &mut VmCtx<'_>, s: &Value, re: &Value, arr: Option<&str>) -> Result<f64> {
+    let re = ctx.rt.value_to_str_convfmt(re).into_owned();
+    let s = ctx.rt.value_to_bytes_convfmt(s).into_owned();
+    let bound = match arr {
+        Some(name) => Some(ctx.bind_array_arg(name, "match", "third")?),
+        None => None,
+    };
+    let n = builtins::match_fn(ctx.rt, &s, &re, bound.as_deref())?;
+    if let (Some(name), Some(bound)) = (arr, bound) {
+        ctx.unbind_array_arg(name, &bound);
+    }
+    Ok(n)
+}
+
+/// `@name(args)` for the builtins that are compiled to their own opcodes: those
+/// that store into an array, and `sub`/`gsub`, which when called indirectly
+/// always work on `$0`. `None` for any other name.
+fn indirect_array_builtin(
+    ctx: &mut VmCtx<'_>,
+    name: &str,
+    names: &[Value],
+    vals: &[Value],
+) -> Result<Option<Value>> {
+    let argc = vals.len();
+    let arity = |ok: bool, msg: &str| match ok {
+        true => Ok(()),
+        false => Err(Error::Runtime(msg.to_string())),
+    };
+    // An array element (`@h("a b", x[1])`) has no name these helpers could use.
+    let array = |i: usize| -> Result<Option<String>> {
+        match names.get(i).map(|n| n.as_str_cow()) {
+            None => Ok(None),
+            Some(n) if n.is_empty() || n == ELEM_REF_MARKER => Err(Error::Runtime(format!(
+                "{name}: argument {} of an indirect call is not an array variable",
+                i + 1
+            ))),
+            Some(n) => Ok(Some(n.into_owned())),
+        }
+    };
+    let n = match name {
+        "split" | "patsplit" => {
+            arity(
+                (2..=4).contains(&argc),
+                &format!("indirect call to {name} requires two to four arguments"),
+            )?;
+            let (arr, seps) = (array(1)?.expect("argc >= 2"), array(3)?);
+            let fs = vals.get(2).cloned();
+            if name == "split" {
+                exec_split(ctx, &vals[0], &arr, fs, seps.as_deref())?
+            } else {
+                exec_patsplit(ctx, &vals[0], &arr, fs, seps.as_deref())?
+            }
+        }
+        "match" => {
+            arity(
+                (2..=3).contains(&argc),
+                "indirect call to match requires two or three arguments",
+            )?;
+            exec_match(ctx, &vals[0], &vals[1], array(2)?.as_deref())?
+        }
+        "asort" | "asorti" => {
+            arity(
+                (1..=3).contains(&argc),
+                &format!("{argc} is invalid as number of arguments for {name}"),
+            )?;
+            let src = array(0)?.expect("argc >= 1");
+            let how = vals.get(2).cloned();
+            exec_asort(ctx, &src, array(1)?.as_deref(), how, name == "asort")?
+        }
+        "sub" | "gsub" => {
+            arity(
+                argc == 2,
+                &format!("{name}: can be called indirectly only with two arguments"),
+            )?;
+            vals.iter().for_each(|v| ctx.push(v.clone()));
+            exec_sub(ctx, SubTarget::Record, name == "gsub")?;
+            return Ok(Some(ctx.pop()));
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(Value::Num(n)))
+}
+
+/// Pop the names and values of a by-reference call's arguments.
+fn pop_by_ref_args(ctx: &mut VmCtx<'_>, argc: u16) -> (Vec<Value>, Vec<Value>) {
+    let argc = argc as usize;
+    let vals = ctx.stack.split_off(ctx.stack.len() - argc);
+    let names = ctx.stack.split_off(ctx.stack.len() - argc);
+    (names, vals)
+}
+
+/// Where the argument `arg` (a variable name, [`ELEM_REF_MARKER`] or empty)
+/// with the pushed value `val` lives when it is, or may become, an array.
+fn arg_home(ctx: &VmCtx<'_>, arg: &Value, val: &Value) -> Option<Home> {
+    let arg = match arg {
+        Value::Str(s) | Value::StrLit(s) => s.as_bytes(),
+        _ => return None,
+    };
+    match val {
+        Value::Uninit if !arg.is_empty() => ctx.home_of(std::str::from_utf8(arg).ok()?),
+        Value::Array(r) if arg == ELEM_REF_MARKER.as_bytes() => {
+            let (root, keys) = decode_elem_ref(r);
+            let mut home = ctx.home_of(&root)?;
+            home.path.extend(keys);
+            Some(home)
+        }
+        _ => None,
+    }
+}
+
 /// Debugger: note entry into user function `name`, recording the call depth and
 /// a `(name, call-site line)` frame for `--dap`. No-op without a debugger, so
 /// the normal call path pays only one `Option` check.
@@ -4019,17 +4153,19 @@ pub(crate) fn debugger_leave_sub(ctx: &mut VmCtx<'_>) {
     ctx.rt.debug_call_stack.pop();
 }
 
-fn exec_call_user_inner_with_frame(
+/// Run a user function: `vals` by position, and `refs` naming the parameters
+/// bound to an array of the caller (`Uninit` in `vals`).
+fn call_user_frame(
     ctx: &mut VmCtx<'_>,
     name: &str,
     mut vals: Vec<Value>,
-) -> Result<(Value, crate::runtime::AwkMap<String, Value>)> {
+    refs: Vec<(String, Home)>,
+) -> Result<Value> {
     let func = ctx
         .cp
         .functions
         .get(name)
-        .ok_or_else(|| Error::Runtime(format!("unknown function `{name}`")))?
-        .clone();
+        .ok_or_else(|| Error::Runtime(format!("unknown function `{name}`")))?;
 
     if ctx.locals.len() >= crate::limits::MAX_USER_CALL_DEPTH {
         return Err(Error::Runtime(format!(
@@ -4038,53 +4174,24 @@ fn exec_call_user_inner_with_frame(
         )));
     }
 
-    while vals.len() < func.params.len() {
-        vals.push(Value::Uninit);
-    }
-    vals.truncate(func.params.len());
-
-    let mut frame = crate::runtime::AwkMap::default();
-    for (p, v) in func.params.iter().zip(vals) {
-        frame.insert(p.clone(), v);
-    }
+    vals.resize(func.params.len(), Value::Uninit);
+    let vars = func.params.iter().cloned().zip(vals).collect();
     debugger_enter_sub(ctx, name);
-    ctx.locals.push(frame);
-    let was_fn = ctx.in_function;
-    ctx.in_function = true;
+    ctx.locals.push(Frame { vars, refs });
+    let was_fn = std::mem::replace(&mut ctx.in_function, true);
 
-    let result = match execute(&func.body, ctx) {
-        Ok(VmSignal::Normal) => Value::Uninit,
-        Ok(VmSignal::Return(v)) => v,
-        Ok(VmSignal::Next) => {
-            ctx.locals.pop();
-            ctx.in_function = was_fn;
-            debugger_leave_sub(ctx);
-            return Err(Error::Next);
-        }
-        Ok(VmSignal::NextFile) => {
-            ctx.locals.pop();
-            ctx.in_function = was_fn;
-            debugger_leave_sub(ctx);
-            return Err(Error::NextFile);
-        }
-        Ok(VmSignal::ExitPending) => {
-            ctx.locals.pop();
-            ctx.in_function = was_fn;
-            debugger_leave_sub(ctx);
-            return Err(Error::Exit(ctx.rt.exit_code));
-        }
-        Err(e) => {
-            ctx.locals.pop();
-            ctx.in_function = was_fn;
-            debugger_leave_sub(ctx);
-            return Err(e);
-        }
-    };
+    let signal = execute(&func.body, ctx);
 
-    let frame = ctx.locals.pop().unwrap_or_default();
+    ctx.locals.pop();
     ctx.in_function = was_fn;
     debugger_leave_sub(ctx);
-    Ok((result, frame))
+    match signal? {
+        VmSignal::Normal => Ok(Value::Uninit),
+        VmSignal::Return(v) => Ok(v),
+        VmSignal::Next => Err(Error::Next),
+        VmSignal::NextFile => Err(Error::NextFile),
+        VmSignal::ExitPending => Err(Error::Exit(ctx.rt.exit_code)),
+    }
 }
 
 #[cfg(test)]

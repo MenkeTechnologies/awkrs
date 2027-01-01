@@ -218,14 +218,19 @@ pub enum Op {
     CallBuiltin(u32, u16),
     /// Pop `argc` args, call user function by name index, push result.
     CallUser(u32, u16),
-    /// Pop `argc` args then callee name (TOS), resolve builtin or user function, push result.
+    /// Pop the callee name (TOS), then arguments and names laid out as for
+    /// [`Op::CallUserBindArrays`]; resolve a builtin or user function, push result.
     CallIndirect(u16),
-    /// Pop `argc` args + `argc` names (in two consecutive groups), call user
-    /// function, then write-back each Value::Array param to the caller's
-    /// named var if name is non-empty. Enables POSIX array call-by-reference.
-    /// Stack layout (top-down): [name_argc, ..., name_1, value_argc, ..., value_1].
-    /// `name_idx` is the function name's string-pool index; `argc` is the arg count.
+    /// Call a user function that may be passed arrays, which awk passes by
+    /// reference. Stack layout, bottom to top: `[name_1, .., name_argc,
+    /// value_1, .., value_argc]`; `name_i` is the variable argument `i` names,
+    /// or empty for any other expression. The fields are the function name's
+    /// string-pool index and the argument count.
     CallUserBindArrays(u32, u16),
+    /// Push variable `name` as a user-function argument: a scalar's value, or
+    /// unassigned when it is an array, which the call then binds by reference
+    /// (see [`Op::CallUserBindArrays`]) instead of copying.
+    GetVarArg(u32),
 
     /// `typeof(var)` — interned name; push `"string"` / `"number"` / `"array"` / `"untyped"`.
     TypeofVar(u32),
@@ -272,8 +277,8 @@ pub enum Op {
     /// and user functions, which accept a subarray.
     ElemAny(u32, u16),
     /// Pop `depth` subscripts; push a reference to the element `arr[k1]..[kn]`
-    /// for a user-function argument, so a subarray passed by reference can be
-    /// written back (see [`Op::CallUserBindArrays`]).
+    /// for a user-function argument, so the call can bind a subarray by
+    /// reference (see [`Op::CallUserBindArrays`]).
     ElemRef(u32, u16),
     /// Pop `depth` subscripts and copy the element `arr[k1]..[kn]` into the
     /// hidden variable `tmp`, so a builtin that takes a variable (`split`

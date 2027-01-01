@@ -14,7 +14,7 @@ use super::*;
 /// Marker a user-function call pushes in place of a variable name for an
 /// argument that is an array element: the argument's value is then either the
 /// element itself (a scalar) or an element reference (see [`elem_ref_value`]),
-/// so a subarray passed by reference can be written back after the call.
+/// which the call binds the parameter to.
 pub(crate) const ELEM_REF_MARKER: &str = "\0elem";
 
 /// gawk's spelling of an element in a fatal: `a["1"]["x"]`.
@@ -76,18 +76,10 @@ impl VmCtx<'_> {
                 "SYMTAB elements cannot be used as subarrays".into(),
             ));
         }
-        if let Some(slot) = self.locals.last_mut().and_then(|f| f.get_mut(name)) {
-            return as_array_mut(slot, name);
+        if self.local(name).is_some() {
+            return as_array_mut(self.local_mut(name).expect("just checked"), name);
         }
-        if !self.rt.vars.contains_key(name) {
-            // A parallel worker reads the shared globals; it writes a copy.
-            let inherited = match self.rt.get_global_var(name) {
-                Some(Value::Array(a)) => Value::Array(a.clone()),
-                _ => Value::Uninit,
-            };
-            self.rt.vars.insert(name.to_string(), inherited);
-        }
-        as_array_mut(self.rt.vars.get_mut(name).expect("inserted"), name)
+        as_array_mut(self.rt.global_slot_mut(name), name)
     }
 
     /// The subarray `name[path[0]]..[path[n-1]]`. A missing element on the way
@@ -157,7 +149,7 @@ impl VmCtx<'_> {
     /// The element a user-function argument `name[k1]..[kn]` names, ready to
     /// pass: a scalar is passed as its value; a subarray, or an element that
     /// does not exist yet (the callee may make it a subarray), is passed as a
-    /// reference that the call resolves and writes back.
+    /// reference that the call resolves.
     pub(super) fn elem_ref(&mut self, name: &str, keys: Vec<Vec<u8>>) -> Result<Value> {
         let (key, path) = keys.split_last().expect("at least one subscript");
         match self.elem_any(name, path, key)? {

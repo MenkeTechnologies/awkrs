@@ -952,9 +952,7 @@ impl Compiler {
             }
 
             Expr::IndirectCall { callee, args } => {
-                for a in args {
-                    self.compile_expr(a, ops);
-                }
+                self.compile_by_ref_args(args, ops);
                 self.compile_expr(callee, ops);
                 ops.push(Op::CallIndirect(args.len() as u16));
             }
@@ -1318,58 +1316,43 @@ impl Compiler {
                 }
             }
             _ => {
-                // User function call with potential by-reference array args:
-                // emit `CallUserBindArrays` if the callee is a known user
-                // function AND at least one arg is `Expr::Var(arr)` where
-                // `arr` is in array_names. Stack layout (top-down): argc
-                // name-strings, then argc values. After the function returns,
-                // any param value that became a `Value::Array` is written
-                // back to caller's `vars[name]`.
-                let is_user_fn = self.user_funcs.contains(name);
-                // ANY `Expr::Var(n)` arg is a potential by-ref array — we
-                // can't know at compile time whether `n` is statically an
-                // array (it may be a function param itself, indirected).
-                // The runtime write-back is a noop for non-Array values,
-                // so emitting CallUserBindArrays for any Var arg is safe.
-                // An element argument may hold a subarray (gawk arrays of
-                // arrays), which is passed by reference too: it is marked
-                // and pushed through `Op::ElemRef`.
-                let by_ref_array_args: Vec<Option<String>> = if is_user_fn {
-                    args.iter()
-                        .map(|a| match a {
-                            Expr::Var(n) => Some(n.clone()),
-                            Expr::Index { .. } => Some(crate::vm::ELEM_REF_MARKER.to_string()),
-                            _ => None,
-                        })
-                        .collect()
-                } else {
-                    args.iter().map(|_| None).collect()
-                };
-                let any_by_ref = by_ref_array_args.iter().any(|n| n.is_some());
-
-                if is_user_fn && any_by_ref {
-                    // Push the names first (one PushStr per arg position, or
-                    // empty for non-Var args). Then push the values.
-                    for n in &by_ref_array_args {
-                        let s = n.as_deref().unwrap_or("");
-                        let idx = self.strings.intern(s);
-                        ops.push(Op::PushStr(idx));
-                    }
-                    for a in args {
-                        self.compile_arg_ref(a, ops);
-                    }
-                    let name_idx = self.strings.intern(name);
-                    let argc = args.len() as u16;
+                // A variable or element argument may turn out to be an array
+                // — not known at compile time, since it can itself be a
+                // parameter — so a user function called with one goes through
+                // the by-reference call.
+                let by_ref = self.user_funcs.contains(name)
+                    && args
+                        .iter()
+                        .any(|a| matches!(a, Expr::Var(_) | Expr::Index { .. }));
+                let name_idx = self.strings.intern(name);
+                let argc = args.len() as u16;
+                if by_ref {
+                    self.compile_by_ref_args(args, ops);
                     ops.push(Op::CallUserBindArrays(name_idx, argc));
                 } else {
                     for a in args {
                         self.compile_expr(a, ops);
                     }
-                    let name_idx = self.strings.intern(name);
-                    let argc = args.len() as u16;
                     ops.push(Op::CallBuiltin(name_idx, argc));
                 }
             }
+        }
+    }
+
+    /// Push the names, then the values, of the arguments of a call that binds
+    /// arrays by reference (layout: [`Op::CallUserBindArrays`]).
+    fn compile_by_ref_args(&mut self, args: &[Expr], ops: &mut Vec<Op>) {
+        for a in args {
+            let name = match a {
+                Expr::Var(n) => n.as_str(),
+                Expr::Index { .. } => crate::vm::ELEM_REF_MARKER,
+                _ => "",
+            };
+            let idx = self.strings.intern(name);
+            ops.push(Op::PushStr(idx));
+        }
+        for a in args {
+            self.compile_arg_ref(a, ops);
         }
     }
 
@@ -1671,7 +1654,13 @@ impl Compiler {
                 self.compile_array_key(indices, ops);
                 ops.push(Op::ElemRef(arr_idx, depth + 1));
             }
-            other => self.compile_expr(other, ops),
+            other => {
+                self.compile_expr(other, ops);
+                if let (Expr::Var(_), Some(Op::GetVar(idx))) = (other, ops.last()) {
+                    let idx = *idx;
+                    *ops.last_mut().expect("just matched") = Op::GetVarArg(idx);
+                }
+            }
         }
     }
 
@@ -1841,6 +1830,14 @@ fn propagate_array_call_args(
             }
             Expr::IndirectCall { callee, args } => {
                 visit_expr(callee, user_fns, names);
+                // Any function may be the one called.
+                for (i, a) in args.iter().enumerate() {
+                    let array_param =
+                        |ps: &Vec<String>| ps.get(i).is_some_and(|p| names.contains(p));
+                    if let (Expr::Var(arg_name), true) = (a, user_fns.values().any(array_param)) {
+                        names.insert(arg_name.clone());
+                    }
+                }
                 for a in args {
                     visit_expr(a, user_fns, names);
                 }

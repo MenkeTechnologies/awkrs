@@ -1004,7 +1004,7 @@ pub(super) fn sort_keys_with_custom_cmp(
         if arr_name == "SYMTAB" {
             ctx.rt.symtab_elem_get(&k.to_str_lossy())
         } else {
-            ctx.rt.array_get(arr_name, &k.to_str_lossy())
+            ctx.array_elem_get(arr_name, &k.to_str_lossy())
         }
     })
 }
@@ -1107,71 +1107,11 @@ fn sort_by_user_cmp<T>(
     Ok(())
 }
 
-/// Run a user function with explicit arguments (VM stack path and JIT `MIXED_CALL_USER_*`).
+/// Run a user function with explicit argument values.
 pub(crate) fn exec_call_user_inner(
     ctx: &mut VmCtx<'_>,
     name: &str,
-    mut vals: Vec<Value>,
+    vals: Vec<Value>,
 ) -> Result<Value> {
-    let func = ctx
-        .cp
-        .functions
-        .get(name)
-        .ok_or_else(|| Error::Runtime(format!("unknown function `{name}`")))?
-        .clone();
-
-    if ctx.locals.len() >= crate::limits::MAX_USER_CALL_DEPTH {
-        return Err(Error::Runtime(format!(
-            "maximum user function call depth ({}) exceeded",
-            crate::limits::MAX_USER_CALL_DEPTH
-        )));
-    }
-
-    while vals.len() < func.params.len() {
-        vals.push(Value::Uninit);
-    }
-    vals.truncate(func.params.len());
-
-    let mut frame = AwkMap::default();
-    for (p, v) in func.params.iter().zip(vals) {
-        frame.insert(p.clone(), v);
-    }
-    crate::vm::debugger_enter_sub(ctx, name);
-    ctx.locals.push(frame);
-    let was_fn = ctx.in_function;
-    ctx.in_function = true;
-
-    let result = match execute(&func.body, ctx) {
-        Ok(VmSignal::Normal) => Value::Uninit,
-        Ok(VmSignal::Return(v)) => v,
-        Ok(VmSignal::Next) => {
-            ctx.locals.pop();
-            ctx.in_function = was_fn;
-            crate::vm::debugger_leave_sub(ctx);
-            return Err(Error::Next);
-        }
-        Ok(VmSignal::NextFile) => {
-            ctx.locals.pop();
-            ctx.in_function = was_fn;
-            crate::vm::debugger_leave_sub(ctx);
-            return Err(Error::NextFile);
-        }
-        Ok(VmSignal::ExitPending) => {
-            ctx.locals.pop();
-            ctx.in_function = was_fn;
-            crate::vm::debugger_leave_sub(ctx);
-            return Err(Error::Exit(ctx.rt.exit_code));
-        }
-        Err(e) => {
-            ctx.locals.pop();
-            ctx.in_function = was_fn;
-            crate::vm::debugger_leave_sub(ctx);
-            return Err(e);
-        }
-    };
-
-    ctx.locals.pop();
-    ctx.in_function = was_fn;
-    crate::vm::debugger_leave_sub(ctx);
-    Ok(result)
+    call_user_frame(ctx, name, vals, Vec::new())
 }
