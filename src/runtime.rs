@@ -1746,7 +1746,7 @@ fn read_record_from_stream<R: BufRead>(
     rs: &str,
     regex_rs: Option<&AwkRegex>,
     leftover: &mut Vec<u8>,
-) -> Result<Option<(String, Vec<u8>)>> {
+) -> Result<Option<(AwkStr, Vec<u8>)>> {
     let mut buf = Vec::new();
     let mut sep = Vec::new();
     let got = crate::record_io::read_next_record_from(
@@ -1757,15 +1757,10 @@ fn read_record_from_stream<R: BufRead>(
     }
     // Only the newline path leaves its terminator in the record; every other
     // `RS` form hands the separator back through `sep` instead.
-    let end = if rs == "\n" {
-        crate::record_io::trim_end_record_bytes(&buf)
-    } else {
-        buf.len()
-    };
-    Ok(Some((
-        String::from_utf8_lossy(&buf[..end]).into_owned(),
-        sep,
-    )))
+    if rs == "\n" {
+        buf.truncate(crate::record_io::trim_end_record_bytes(&buf));
+    }
+    Ok(Some((buf.into(), sep)))
 }
 
 /// [`translate_awk_re_to_rust`] for a pattern that is itself a byte string.
@@ -3279,7 +3274,7 @@ impl Runtime {
     }
 
     /// `getline … <& "cmd"` — one line from the coprocess stdout.
-    pub fn read_line_coproc(&mut self, cmd: &str) -> Result<Option<String>> {
+    pub fn read_line_coproc(&mut self, cmd: &str) -> Result<Option<AwkStr>> {
         self.ensure_coproc(cmd)?;
         let to = self.procinfo_read_timeout_ms_for(cmd);
         #[cfg(unix)]
@@ -3302,7 +3297,7 @@ impl Runtime {
     /// subsequent `getline`s advance through the **same** stream. `close(cmd)` tears
     /// the pipe down. Before this caching, every call respawned `cmd`, which made
     /// `while ((cmd | getline x) > 0)` loop forever on the first line of output.
-    pub fn read_line_pipe(&mut self, cmd: &str) -> Result<Option<String>> {
+    pub fn read_line_pipe(&mut self, cmd: &str) -> Result<Option<AwkStr>> {
         self.require_unsandboxed_io()?;
         if !self.pipe_stdout.contains_key(cmd) {
             let mut child = Command::new("sh")
@@ -3775,7 +3770,7 @@ impl Runtime {
     }
 
     /// Next **record** from the primary input stream (respects `RS`), used by `getline` with no redirection.
-    pub fn read_line_primary(&mut self) -> Result<Option<String>> {
+    pub fn read_line_primary(&mut self) -> Result<Option<AwkStr>> {
         if self.input_reader.is_none() {
             if self.primary_input_done {
                 // Main input already ran to completion (we are in `END`, or after
@@ -3809,7 +3804,7 @@ impl Runtime {
     }
 
     /// One record from the attached primary reader; `None` at its end of file.
-    pub(crate) fn read_line_primary_current(&mut self) -> Result<Option<String>> {
+    pub(crate) fn read_line_primary_current(&mut self) -> Result<Option<AwkStr>> {
         let Some(reader) = self.input_reader.clone() else {
             return Ok(None);
         };
@@ -3844,9 +3839,7 @@ impl Runtime {
         } else {
             self.line_buf.len()
         };
-        Ok(Some(
-            String::from_utf8_lossy(&self.line_buf[..end]).into_owned(),
-        ))
+        Ok(Some(self.line_buf[..end].into()))
     }
 
     /// `RS`, its compiled regex form, and this stream's carry-over buffer, all
@@ -3888,7 +3881,7 @@ impl Runtime {
     }
 
     /// `getline var < filename` — one record from a kept-open file handle.
-    pub fn read_line_file(&mut self, path: &str) -> Result<Option<String>> {
+    pub fn read_line_file(&mut self, path: &str) -> Result<Option<AwkStr>> {
         self.require_unsandboxed_io()?;
         // Embedded run: standard input is the caller's `input`, read through the
         // same cursor as the record loop (end of file once that stream is spent).
@@ -3905,20 +3898,19 @@ impl Runtime {
             if n == 0 {
                 return Ok(None);
             }
-            return Ok(Some(String::from_utf8_lossy(&buf[..n]).into_owned()));
+            return Ok(Some(buf[..n].into()));
         }
         if path.starts_with("/inet/tcp/") {
             self.ensure_inet_tcp_pair(path)?;
             let reader = self.inet_tcp_read.get_mut(path).unwrap();
-            let mut line = String::new();
-            let n = reader.read_line(&mut line).map_err(Error::Io)?;
+            let mut line = Vec::new();
+            let n = reader.read_until(b'\n', &mut line).map_err(Error::Io)?;
             if n == 0 {
                 return Ok(None);
             }
             // The caller no longer trims, so strip the terminator here.
-            let keep = line.trim_end_matches('\n').len();
-            line.truncate(keep);
-            return Ok(Some(line));
+            line.truncate(line.strip_suffix(b"\n").unwrap_or(&line).len());
+            return Ok(Some(line.into()));
         }
         if path.starts_with("/inet/") {
             return Err(Error::Runtime(format!(
@@ -3949,7 +3941,7 @@ impl Runtime {
             }
             let name = names[*i].clone();
             *i += 1;
-            return Ok(Some(name));
+            return Ok(Some(name.into()));
         }
         if !self.file_handles.contains_key(path) {
             // Preserve the underlying `io::Error` so `getline_error_code_for_key`
@@ -3981,8 +3973,8 @@ impl Runtime {
     /// one-true-awk have no `RT` at all, so there is nothing to disagree with.
     fn finish_redirected_getline(
         &mut self,
-        read: Option<(String, Vec<u8>)>,
-    ) -> Result<Option<String>> {
+        read: Option<(AwkStr, Vec<u8>)>,
+    ) -> Result<Option<AwkStr>> {
         match read {
             Some((record, sep)) => {
                 self.set_rt_from_bytes(&sep);

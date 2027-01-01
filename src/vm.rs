@@ -3265,7 +3265,7 @@ fn apply_getline_line(
     ctx: &mut VmCtx<'_>,
     target: &GetlineLvalue,
     source: GetlineSource,
-    line: Option<String>,
+    line: Option<AwkStr>,
 ) -> Result<()> {
     let Some(l) = line else {
         // Naming an element as the target creates it even when nothing is
@@ -3296,17 +3296,15 @@ fn apply_getline_line(
     // record loop all report 2.
     match target {
         // getline var — read into variable only, do NOT touch $0/fields/NF.
-        GetlineLvalue::Var(name) => ctx.set_var(name, Value::Str(l.into()))?,
+        GetlineLvalue::Var(name) => ctx.set_var(name, Value::Str(l))?,
         GetlineLvalue::Slot(slot) => {
-            ctx.rt.slots[*slot] = Value::Str(l.into());
+            ctx.rt.slots[*slot] = Value::Str(l);
             ctx.rt.touch_slot(*slot);
         }
         // Input is user data, so a field or element read this way is a
         // numeric string when it looks like a number.
         GetlineLvalue::Field(i) => ctx.rt.set_field_strnum(*i, l.as_bytes(), true)?,
-        GetlineLvalue::Elem(name, key) => {
-            ctx.array_elem_set(name, key.clone(), Value::Str(l.into()))
-        }
+        GetlineLvalue::Elem(name, key) => ctx.array_elem_set(name, key.clone(), Value::Str(l)),
         GetlineLvalue::Record => {
             // getline (no var) — update $0 and re-split fields, then update NF.
             let fs = ctx
@@ -3329,7 +3327,7 @@ fn apply_getline_line(
 /// the one opened, and opening the first file from `BEGIN` runs `BEGINFILE`,
 /// as in gawk. Reaching the end of the last file runs its `ENDFILE` too, and
 /// [`Runtime::endfile_ran`] keeps the record loop from running it again.
-fn read_primary_with_file_rules(ctx: &mut VmCtx<'_>) -> Result<Option<String>> {
+fn read_primary_with_file_rules(ctx: &mut VmCtx<'_>) -> Result<Option<AwkStr>> {
     if ctx.cp.beginfile_chunks.is_empty() && ctx.cp.endfile_chunks.is_empty() {
         return ctx.rt.read_line_primary();
     }

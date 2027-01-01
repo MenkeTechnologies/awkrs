@@ -678,13 +678,12 @@ impl fusevm::AwkHost for AwkRuntimeHost {
             };
             match line_res {
                 Ok(Some(l)) => {
-                    let trimmed = l.trim_end_matches(['\n', '\r']).to_string();
                     let fs = rt
                         .vars
                         .get("FS")
                         .map(|v| v.as_str())
                         .unwrap_or_else(|| " ".to_string());
-                    rt.set_field_sep_split(&fs, trimmed.as_bytes());
+                    rt.set_field_sep_split(&fs, l.as_bytes());
                     rt.ensure_fields_split();
                     let nf = rt.nf() as f64;
                     rt.vars.insert("NF".into(), crate::runtime::Value::Num(nf));

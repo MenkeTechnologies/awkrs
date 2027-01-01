@@ -441,3 +441,22 @@ fn regex_works_on_characters_in_a_utf8_locale() {
     assert_eq!(code, 0);
     assert_eq!(String::from_utf8(out).unwrap(), "4 -é-€-x-\n-é-b-\n1 1 0\n");
 }
+
+// ── getline bytes, FIELDWIDTHS ──────────────────────────────────────────────
+
+/// A record read by any form of `getline` keeps every byte, including one that
+/// is not part of valid UTF-8 (all three references).
+#[test]
+fn getline_keeps_bytes_that_are_not_utf8() {
+    let f = Fixture::new("getline_bytes", "");
+    std::fs::write(f.path(), b"a\xe9b c\n").expect("write fixture");
+    let program = format!(
+        r#"BEGIN{{f="{}"; getline l < f; print l; "cat " f | getline p; print p; close(f); getline < f; print $1; getline; print; getline m; print m}}"#,
+        f.path()
+    );
+    for locale in ["C", "en_US.UTF-8"] {
+        let (code, out) = run_awkrs_bytes_locale(locale, &[], &program, b"x\xff\ny\xe9z\n");
+        assert_eq!(code, 0);
+        assert_eq!(out, b"a\xe9b c\na\xe9b c\na\xe9b\nx\xff\ny\xe9z\n");
+    }
+}
