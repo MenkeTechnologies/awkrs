@@ -11,7 +11,7 @@
 pub const MAX_USER_CALL_DEPTH: usize = 32;
 /// `MAX_USER_CALL_DEPTH` constant.
 #[cfg(not(test))]
-pub const MAX_USER_CALL_DEPTH: usize = 150;
+pub const MAX_USER_CALL_DEPTH: usize = 10_000;
 
 #[cfg(test)]
 mod tests {

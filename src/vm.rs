@@ -4155,6 +4155,11 @@ pub(crate) fn debugger_leave_sub(ctx: &mut VmCtx<'_>) {
 
 /// Run a user function: `vals` by position, and `refs` naming the parameters
 /// bound to an array of the caller (`Uninit` in `vals`).
+/// Host stack a user function call must find free, and the size of the segment
+/// added when it does not. A call costs tens of KiB in an unoptimized build.
+const STACK_RED_ZONE: usize = 512 * 1024;
+const STACK_SEGMENT: usize = 16 * 1024 * 1024;
+
 fn call_user_frame(
     ctx: &mut VmCtx<'_>,
     name: &str,
@@ -4180,7 +4185,9 @@ fn call_user_frame(
     ctx.locals.push(Frame { vars, refs });
     let was_fn = std::mem::replace(&mut ctx.in_function, true);
 
-    let signal = execute(&func.body, ctx);
+    // A call nests on the host stack, which is continued on the heap when it
+    // runs low, so that the depth cap is what ends a runaway recursion.
+    let signal = stacker::maybe_grow(STACK_RED_ZONE, STACK_SEGMENT, || execute(&func.body, ctx));
 
     ctx.locals.pop();
     ctx.in_function = was_fn;
